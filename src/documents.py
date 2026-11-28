@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from statistics import median
 from dataclasses import dataclass
 from pathlib import Path
@@ -96,7 +97,14 @@ def _extract_pdf(path: Path) -> list[PageText]:
                         warning = "OCR bỏ qua vì kết quả giống nhiễu từ hình/sơ đồ."
                 except RuntimeError:
                     warning = "Trang không có text layer và OCR không khả dụng."
-            pages.append(PageText(number, section, text, warning))
+            pages.append(
+                PageText(
+                    number,
+                    unicodedata.normalize("NFC", section),
+                    unicodedata.normalize("NFC", text),
+                    warning,
+                )
+            )
     return pages
 
 
@@ -181,7 +189,13 @@ def _extract_docx(path: Path) -> list[PageText]:
                     continue
         if text:
             pending_title = ""
-            pages.append(PageText(len(pages) + 1, " > ".join(headings), text))
+            pages.append(
+                PageText(
+                    len(pages) + 1,
+                    unicodedata.normalize("NFC", " > ".join(headings)),
+                    unicodedata.normalize("NFC", text),
+                )
+            )
     return pages
 
 
@@ -228,5 +242,11 @@ def _extract_pptx(path: Path) -> list[PageText]:
                 items.remove(chosen)
         ordered = sorted(items, key=lambda item: (round(item[0] / band_height), item[1]))
         blocks = ([title] if title else []) + [item[2] for item in ordered]
-        pages.append(PageText(number, title, "\n".join(blocks)))
+        pages.append(
+            PageText(
+                number,
+                unicodedata.normalize("NFC", title),
+                unicodedata.normalize("NFC", "\n".join(blocks)),
+            )
+        )
     return pages

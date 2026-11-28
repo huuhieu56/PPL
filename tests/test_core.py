@@ -285,11 +285,11 @@ def test_chunking_preserves_paragraph_boundaries_until_a_paragraph_is_too_long()
     ]
     chunks, nodes = build_hierarchy(
         blocks, doc_id="d", course="Biology", source_type="docx",
-        file_type="docx", chunk_tokens=12, overlap_tokens=3,
+        file_type="docx", chunk_tokens=8, overlap_tokens=3,
     )
     assert [(chunk.page, chunk.page_end) for chunk in chunks] == [(1, 2), (3, 3)]
-    assert [chunk.word_start for chunk in chunks] == [0, 12]
-    assert [chunk.word_end for chunk in chunks] == [12, 18]
+    assert [chunk.word_start for chunk in chunks] == [0, 8]
+    assert [chunk.word_end for chunk in chunks] == [8, 12]
     validate_hierarchy(chunks, nodes)
 
 
@@ -310,8 +310,9 @@ def test_docx_headings_and_tables_keep_reading_order(tmp_path):
     assert [block.page for block in blocks] == [1, 2, 3]
     assert [block.section for block in blocks] == ["Chương 1", "Chương 1", "Chương 1 > Mục 1.1"]
     chunks, _ = build_hierarchy(blocks, doc_id="d", course="Lịch sử", source_type="docx", chunk_tokens=50, overlap_tokens=5)
-    assert "[Đoạn 1]" in chunks[0].text
+    assert "[Đoạn 1]" not in chunks[0].text
     assert "[Trang" not in chunks[0].text
+    assert "Định nghĩa ban đầu" in chunks[0].text
 
 
 def test_docx_flat_heading_styles_keep_chapter_numbering_scope(tmp_path):
@@ -531,3 +532,24 @@ def test_single_retrievers_do_not_run_the_other_model():
     index.dense_scores = lambda *args: {"c1": 0.9}
     index.sparse_scores = lambda *args: (_ for _ in ()).throw(AssertionError("bm25 called"))
     assert retrieve("Cơ sở dữ liệu", index, RagConfig(method="dense", top_l=10))[0].chunk.chunk_id == "c1"
+
+
+def test_tokenize_vi_normalizes_nfc_and_strips_punctuation_preserving_codes():
+    import unicodedata
+    from src.chunking import tokenize_vi
+
+    nfd = unicodedata.normalize("NFD", "Tế bào (CS-101) học kỳ 2024/2025 là gì?")
+    nfc_tokens = tokenize_vi(nfd)
+    assert nfc_tokens == ["tế", "bào", "cs-101", "học", "kỳ", "2024/2025", "là", "gì"]
+    assert all(token == unicodedata.normalize("NFC", token) for token in nfc_tokens)
+
+
+def test_adaptive_alpha_matches_bm25_idf_for_punctuated_vietnamese_query():
+    from rank_bm25 import BM25L
+    from src.chunking import tokenize_vi
+
+    bm25 = BM25L([tokenize_vi("Mã môn AI101 là nhập môn trí tuệ nhân tạo."), tokenize_vi("Cơ sở dữ liệu.")])
+    idf = {token: float(val) for token, val in bm25.idf.items()}
+    alpha, signals = adaptive_alpha("Mã môn AI101?", alpha0=0.5, beta=0.3, idf=idf)
+    assert signals["max_idf"] > 0.0
+    assert alpha > 0.5

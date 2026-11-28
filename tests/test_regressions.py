@@ -178,3 +178,100 @@ def test_generated_answer_without_valid_source_is_refused(monkeypatch, text):
     client = SimpleNamespace(invoke=lambda *_args, **_kwargs: SimpleNamespace(text=text, usage_metadata={}))
     answer = rag.answer_question("Tế bào là gì?", SimpleNamespace(expand_chunk=lambda c, _n: c), RagConfig(use_reranker=False), client, "test")
     assert answer.refused and answer.text == rag.REFUSAL_TEXT and not answer.citations
+
+
+def test_documents_extract_normalizes_nfd_to_nfc(tmp_path):
+    import unicodedata
+    from docx import Document
+    from pptx import Presentation
+
+    nfd_heading = unicodedata.normalize("NFD", "Chương 1: Tế bào")
+    nfd_body = unicodedata.normalize("NFD", "Tế bào là đơn vị cơ bản.")
+
+    docx_path = tmp_path / "nfd.docx"
+    doc = Document()
+    doc.add_heading(nfd_heading, level=1)
+    doc.add_paragraph(nfd_body)
+    doc.save(docx_path)
+    docx_pages = extract_document(docx_path)
+    assert docx_pages[0].section == unicodedata.normalize("NFC", nfd_heading)
+    assert docx_pages[0].text == unicodedata.normalize("NFC", nfd_body)
+
+    pptx_path = tmp_path / "nfd.pptx"
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[1])
+    slide.shapes.title.text = nfd_heading
+    slide.placeholders[1].text = nfd_body
+    deck.save(pptx_path)
+    pptx_pages = extract_document(pptx_path)
+    assert pptx_pages[0].section == unicodedata.normalize("NFC", nfd_heading)
+    assert pptx_pages[0].text == unicodedata.normalize("NFC", f"{nfd_heading}\n{nfd_body}")
+
+    pdf_path = tmp_path / "nfd.pdf"
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    page.insert_text((72, 72), "Te bao")
+    pdf.set_toc([[1, nfd_heading, 1]])
+    pdf.save(pdf_path)
+    pdf.close()
+    pdf_pages = extract_document(pdf_path)
+    assert pdf_pages[0].section == unicodedata.normalize("NFC", nfd_heading)
+    assert pdf_pages[0].text == unicodedata.normalize("NFC", pdf_pages[0].text)
+
+
+def test_corpus_v11_uses_chunk_words_and_invalidates_v10_cache(tmp_path):
+    import json
+    from docx import Document
+
+    path = tmp_path / "lesson.docx"
+    doc = Document()
+    doc.add_heading("Mục 1", level=1)
+    doc.add_paragraph("Nội dung bài học về tế bào.")
+    doc.save(path)
+
+    settings = load_settings(tmp_path)
+    config = {"chunk_words": 450, "overlap_words": 75}
+    first = build_corpus(
+        [path],
+        {str(path): {"course": "Sinh học", "source_type": "docx"}},
+        settings,
+        config,
+    )
+    manifest = json.loads((first.chunks_path.parent / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["chunking"] == "hierarchical-v11"
+    first_chunk_text = json.loads(first.chunks_path.read_text(encoding="utf-8").splitlines()[0])["text"]
+    assert "[Đoạn" not in first_chunk_text
+
+    # Simulate an older hierarchical-v10 directory with legacy prefixed text; v11 must NOT reuse it.
+    v10_dir = tmp_path / "v10_prev"
+    v10_dir.mkdir()
+    legacy_chunk = json.loads(first.chunks_path.read_text(encoding="utf-8").splitlines()[0])
+    legacy_chunk["text"] = "Mục 1\n[Đoạn 1] Nội dung cũ"
+    (v10_dir / "chunks.jsonl").write_text(json.dumps(legacy_chunk, ensure_ascii=False) + "\n", encoding="utf-8")
+    (v10_dir / "hierarchy.jsonl").write_text(first.hierarchy_path.read_text(encoding="utf-8"), encoding="utf-8")
+    (v10_dir / "manifest.json").write_text(
+        json.dumps({"documents": manifest["documents"], "config": config, "chunking": "hierarchical-v10"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    rebuilt = build_corpus(
+        [path],
+        {str(path): {"course": "Sinh học", "source_type": "docx"}},
+        settings,
+        config,
+        previous_dir=v10_dir,
+    )
+    rebuilt_text = json.loads(rebuilt.chunks_path.read_text(encoding="utf-8").splitlines()[0])["text"]
+    assert "[Đoạn" not in rebuilt_text
+    assert "Nội dung bài học về tế bào." in rebuilt_text
+
+
+def test_adaptive_alpha_matches_hyphenated_code_and_nfd_vietnamese_idf():
+    import unicodedata
+    from src.retrieval import adaptive_alpha
+
+    idf = {"cs-101": 2.5, "mã": 1.8, "môn": 0.2}
+    nfd_query = unicodedata.normalize("NFD", "Mã môn CS-101?")
+    alpha, signals = adaptive_alpha(nfd_query, alpha0=0.5, beta=0.3, idf=idf)
+    assert signals["max_idf"] == 1.0
+    assert alpha > 0.5

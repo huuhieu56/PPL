@@ -1,6 +1,7 @@
 import math
 import re
 
+from src.chunking import tokenize_vi
 from src.index import RetrievalIndex
 from src.models import Chunk, RagConfig, SearchResult
 
@@ -23,7 +24,7 @@ def adaptive_alpha(
 ) -> tuple[float, dict[str, float]]:
     compact = query.strip()
     length = max(len(compact), 1)
-    tokens = re.findall(r"\w+", compact.lower(), flags=re.UNICODE)
+    tokens = tokenize_vi(compact)
     idf_scale = max(1.0, max(idf.values(), default=0.0))
     signals = {
         "digit": sum(character.isdigit() for character in compact) / length,
