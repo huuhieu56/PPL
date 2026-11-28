@@ -245,7 +245,8 @@ class RetrievalIndex:
         tokens = [tokenize_vi(chunk.text, meta["tokenizer_mode"]) for chunk in chunks]
         folded_tokens = [tokenize_vi_unaccented(chunk.text, meta["tokenizer_mode"]) for chunk in chunks]
         expected = meta["embedding_config"]
-        if expected != embedding_config(os.getenv("EMBEDDING_MODEL") or meta["embedding_model"]):
+        current = embedding_config(os.getenv("EMBEDDING_MODEL") or meta["embedding_model"])
+        if (expected.get("provider"), expected.get("model")) != (current["provider"], current["model"]):
             raise ValueError("Embedding configuration differs from this index; rebuild the corpus")
         client = qdrant_client or make_qdrant_client()
         if not client.collection_exists(meta["collection"]):

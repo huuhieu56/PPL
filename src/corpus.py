@@ -134,7 +134,9 @@ def index_corpus(
     active = database.get_active_corpus()
     previous_dir = Path(active["chunks_path"]).parent if active and active.get("chunks_path") else None
     embedding_model = os.getenv("EMBEDDING_MODEL") or retrieval["embedding_model"]
-    identity = {"embedding": embedding_config(embedding_model), "tokenizer": retrieval["tokenizer"]}
+    emb_cfg = embedding_config(embedding_model)
+    emb_identity = {"provider": emb_cfg["provider"], "model": emb_cfg["model"]}
+    identity = {"embedding": emb_identity, "tokenizer": retrieval["tokenizer"]}
     corpus = build_corpus(files, metadata, settings, chunking, previous_dir=previous_dir, index_identity=identity)
     chunks = [Chunk(**json.loads(line)) for line in corpus.chunks_path.read_text(encoding="utf-8").splitlines() if line]
     nodes = [json.loads(line) for line in corpus.hierarchy_path.read_text(encoding="utf-8").splitlines() if line]
@@ -152,7 +154,8 @@ def index_corpus(
             prev_meta_path = settings.data_dir / "indexes" / active["version_id"] / "index_meta.json"
             if prev_meta_path.is_file():
                 prev_meta = json.loads(prev_meta_path.read_text(encoding="utf-8"))
-                if prev_meta.get("embedding_config") == identity["embedding"]:
+                prev_emb = prev_meta.get("embedding_config") or {}
+                if (prev_emb.get("provider"), prev_emb.get("model")) == (emb_identity["provider"], emb_identity["model"]):
                     reuse_collection = prev_meta.get("collection")
         RetrievalIndex.build(
             chunks, index_dir, retrieval["tokenizer"], embedding_model,
