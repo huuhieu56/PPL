@@ -44,5 +44,6 @@ jobs:
           docker load -i "ppl-rag-image-$IMAGE_TAG.tar.gz"
           rm -f "ppl-rag-image-$IMAGE_TAG.tar.gz"
           docker compose -p ppl-rag up -d --no-build --remove-orphans
+          docker image prune -a -f
           docker compose -p ppl-rag ps
           REMOTE
