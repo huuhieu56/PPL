@@ -61,6 +61,7 @@ def test_rag_settings_exposes_parent_context_budget(tmp_path, monkeypatch):
     app.run(timeout=30).switch_page("pages/3_RAG_Settings.py").run(timeout=30)
     assert not app.exception
     assert any(control.label == "Ngữ cảnh cha tối đa (từ)" for control in app.number_input)
+    assert any("Reranker: 0–1" in item.value and "RRF: 0–0.033" in item.value for item in app.caption)
 
 
 def test_documents_page_shows_active_hierarchy_counts(tmp_path, monkeypatch):
@@ -93,7 +94,7 @@ def test_admin_can_submit_upload_and_inspect_saved_chunk(tmp_path, monkeypatch):
     monkeypatch.setattr("src.ui.load_settings", lambda: settings)
     app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
     app.session_state["user"] = {"username": "admin", "role": "admin"}
-    app.run().switch_page("pages/2_Documents.py").run()
+    app.run(timeout=30).switch_page("pages/2_Documents.py").run(timeout=30)
     assert not app.exception
     assert any(button.label == "Bắt đầu xử lý" for button in app.button)
     assert any(button.label == "Xóa tài liệu" for button in app.button)
@@ -111,7 +112,7 @@ def test_overview_counts_active_manifest_not_historical_registry(tmp_path, monke
     monkeypatch.setattr("src.ui.load_settings", lambda: settings)
     app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
     app.session_state["user"] = {"username":"student", "role":"student"}
-    app.run()
+    app.run(timeout=30)
     assert not app.exception
     assert [metric.value for metric in app.metric] == ["1", "1", "5"]
 
@@ -129,8 +130,20 @@ def test_document_scope_survives_leaving_chat(tmp_path, monkeypatch):
     monkeypatch.setattr("src.index.RetrievalIndex.load", lambda _path: index)
     app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
     app.session_state["user"] = {"username":"admin", "role":"admin"}
-    app.run().switch_page("pages/1_Chat.py").run()
-    app.multiselect[0].set_value(["doc"]).run()
-    app.switch_page("pages/2_Documents.py").run()
-    app.switch_page("pages/1_Chat.py").run()
+    app.run(timeout=30).switch_page("pages/1_Chat.py").run(timeout=30)
+    app.multiselect[0].set_value(["doc"]).run(timeout=30)
+    app.switch_page("pages/2_Documents.py").run(timeout=30)
+    app.switch_page("pages/1_Chat.py").run(timeout=30)
     assert not app.exception and app.multiselect[0].value == ["doc"]
+
+
+def test_rag_settings_initializes_refusal_threshold_from_default_yaml(tmp_path, monkeypatch):
+    settings = load_settings(tmp_path)
+    monkeypatch.setattr("src.config.load_settings", lambda: settings)
+    monkeypatch.setattr("src.ui.load_settings", lambda: settings)
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    app.session_state["user"] = {"username": "admin", "role": "admin"}
+    app.run(timeout=30).switch_page("pages/3_RAG_Settings.py").run(timeout=30)
+    assert not app.exception
+    threshold_input = next(control for control in app.number_input if control.label == "Ngưỡng từ chối")
+    assert threshold_input.value == pytest.approx(0.50)

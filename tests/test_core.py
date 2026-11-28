@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 from pptx import Presentation
@@ -92,6 +93,9 @@ def test_reranker_api_orders_candidates_and_rejects_invalid_indices(monkeypatch)
     import io
     import pytest
 
+    monkeypatch.delenv("RERANK_API_KEY", raising=False)
+    monkeypatch.delenv("RERANK_BASE_URL", raising=False)
+    monkeypatch.delenv("RERANK_MODEL", raising=False)
     monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
     candidates = [SearchResult(Chunk(key, "d", "M", "slide", 1, "", key), 1.0, rank, "rrf") for rank, key in enumerate(("a", "b"), 1)]
     items = [{"index": 1, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.1}]
@@ -113,6 +117,68 @@ def test_reranker_api_orders_candidates_and_rejects_invalid_indices(monkeypatch)
     monkeypatch.delenv("EMBEDDING_API_KEY")
     with pytest.raises(ValueError, match="EMBEDDING_API_KEY"):
         rerank("question", candidates)
+
+
+def test_rerank_uses_dedicated_env_and_retries_transient_error(monkeypatch):
+    import io
+    from urllib.error import URLError
+
+    monkeypatch.setenv("RERANK_API_KEY", "rerank-secret")
+    monkeypatch.setenv("RERANK_BASE_URL", "https://rerank.example/v1/rerank")
+    monkeypatch.setenv("RERANK_MODEL", "custom/rerank-model")
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    monkeypatch.setattr("src.reranking.time.sleep", lambda _s: None)
+    candidates = [SearchResult(Chunk("a", "d", "M", "slide", 1, "", "alpha"), 1.0, 1, "rrf")]
+    attempts = []
+
+    def respond(request, timeout):
+        attempts.append((request.full_url, request.get_header("Authorization"), json.loads(request.data)["model"]))
+        if len(attempts) == 1:
+            raise URLError("temporary network glitch")
+        return io.BytesIO(json.dumps({"results": [{"index": 0, "relevance_score": 0.85}]}).encode())
+
+    monkeypatch.setattr("src.reranking.urlopen", respond)
+    ranked, _ = rerank("alpha", candidates)
+    assert len(attempts) == 2
+    assert attempts[0] == ("https://rerank.example/v1/rerank", "Bearer rerank-secret", "custom/rerank-model")
+    assert ranked[0].score == 0.85
+
+
+def test_rerank_retries_transient_http_errors_with_backoff_and_fails_fast_on_400(monkeypatch):
+    import io
+    from urllib.error import HTTPError
+    import pytest
+
+    monkeypatch.setenv("RERANK_API_KEY", "rerank-secret")
+    sleeps = []
+    monkeypatch.setattr("src.reranking.time.sleep", sleeps.append)
+    candidates = [SearchResult(Chunk("a", "d", "M", "slide", 1, "", "alpha"), 1.0, 1, "rrf")]
+    attempts = 0
+
+    def respond_retry(request, timeout):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise HTTPError(request.full_url, 429, "Too Many Requests", {}, None)
+        return io.BytesIO(json.dumps({"results": [{"index": 0, "relevance_score": 0.9}]}).encode())
+
+    monkeypatch.setattr("src.reranking.urlopen", respond_retry)
+    ranked, _ = rerank("alpha", candidates)
+    assert attempts == 3
+    assert sleeps == [0.5, 1.0]
+    assert ranked[0].score == 0.9
+
+    bad_attempts = 0
+
+    def respond_bad_request(request, timeout):
+        nonlocal bad_attempts
+        bad_attempts += 1
+        raise HTTPError(request.full_url, 400, "Bad Request", {}, None)
+
+    monkeypatch.setattr("src.reranking.urlopen", respond_bad_request)
+    with pytest.raises(HTTPError):
+        rerank("alpha", candidates)
+    assert bad_attempts == 1
 
 
 def test_ingestion_preserves_source_and_reading_order(tmp_path):
@@ -220,11 +286,11 @@ def test_chunking_preserves_paragraph_boundaries_until_a_paragraph_is_too_long()
     ]
     chunks, nodes = build_hierarchy(
         blocks, doc_id="d", course="Biology", source_type="docx",
-        file_type="docx", chunk_tokens=12, overlap_tokens=3,
+        file_type="docx", chunk_tokens=8, overlap_tokens=3,
     )
     assert [(chunk.page, chunk.page_end) for chunk in chunks] == [(1, 2), (3, 3)]
-    assert [chunk.word_start for chunk in chunks] == [0, 12]
-    assert [chunk.word_end for chunk in chunks] == [12, 18]
+    assert [chunk.word_start for chunk in chunks] == [0, 8]
+    assert [chunk.word_end for chunk in chunks] == [8, 12]
     validate_hierarchy(chunks, nodes)
 
 
@@ -245,8 +311,9 @@ def test_docx_headings_and_tables_keep_reading_order(tmp_path):
     assert [block.page for block in blocks] == [1, 2, 3]
     assert [block.section for block in blocks] == ["Chương 1", "Chương 1", "Chương 1 > Mục 1.1"]
     chunks, _ = build_hierarchy(blocks, doc_id="d", course="Lịch sử", source_type="docx", chunk_tokens=50, overlap_tokens=5)
-    assert "[Đoạn 1]" in chunks[0].text
+    assert "[Đoạn 1]" not in chunks[0].text
     assert "[Trang" not in chunks[0].text
+    assert "Định nghĩa ban đầu" in chunks[0].text
 
 
 def test_docx_flat_heading_styles_keep_chapter_numbering_scope(tmp_path):
@@ -466,3 +533,251 @@ def test_single_retrievers_do_not_run_the_other_model():
     index.dense_scores = lambda *args: {"c1": 0.9}
     index.sparse_scores = lambda *args: (_ for _ in ()).throw(AssertionError("bm25 called"))
     assert retrieve("Cơ sở dữ liệu", index, RagConfig(method="dense", top_l=10))[0].chunk.chunk_id == "c1"
+
+
+def test_tokenize_vi_normalizes_nfc_and_strips_punctuation_preserving_codes():
+    import unicodedata
+    from src.chunking import tokenize_vi
+
+    nfd = unicodedata.normalize("NFD", "Tế bào (CS-101) học kỳ 2024/2025 là gì?")
+    nfc_tokens = tokenize_vi(nfd)
+    assert nfc_tokens == ["tế", "bào", "cs-101", "học", "kỳ", "2024/2025", "là", "gì"]
+    assert all(token == unicodedata.normalize("NFC", token) for token in nfc_tokens)
+
+
+def test_adaptive_alpha_matches_bm25_idf_for_punctuated_vietnamese_query():
+    from rank_bm25 import BM25L
+    from src.chunking import tokenize_vi
+
+    bm25 = BM25L([tokenize_vi("Mã môn AI101 là nhập môn trí tuệ nhân tạo."), tokenize_vi("Cơ sở dữ liệu.")])
+    idf = {token: float(val) for token, val in bm25.idf.items()}
+    alpha, signals = adaptive_alpha("Mã môn AI101?", alpha0=0.5, beta=0.3, idf=idf)
+    assert signals["max_idf"] > 0.0
+    assert alpha > 0.5
+
+
+def test_rag_deduplicates_adjacent_pages_already_covered_by_expansion(monkeypatch):
+    chunks, nodes = build_hierarchy(
+        [PageText(1, "Chương 1", "Nội dung trang một."), PageText(2, "Chương 1", "Nội dung trang hai."), PageText(3, "Chương 2", "Nội dung chương hai.")],
+        doc_id="d1", course="M", source_type="slide", chunk_tokens=50, overlap_tokens=0,
+    )
+    monkeypatch.setattr("src.index.embed_documents", lambda texts, _m: [[1.0, 0.0] for _ in texts])
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
+    from qdrant_client import QdrantClient
+    import tempfile
+    from src.index import RetrievalIndex
+
+    with tempfile.TemporaryDirectory() as tmp:
+        index = RetrievalIndex.build(chunks, Path(tmp) / "idx", "whitespace", "api-model", qdrant_client=QdrantClient(":memory:"), hierarchy_nodes=nodes)
+        monkeypatch.setattr("src.rag.retrieve", lambda *_args: [SearchResult(c, 1.0 - i * 0.1, i + 1, "dense") for i, c in enumerate(chunks)])
+        captured = []
+        client = SimpleNamespace(invoke=lambda msgs, **_kw: captured.append(msgs[1]["content"]) or SimpleNamespace(text="Trả lời [1] [2].", usage_metadata={"input_tokens": 5, "output_tokens": 3}))
+        answer = answer_question("Hỏi", index, RagConfig(context_k=2, context_parent_words=200, use_reranker=False), client, "test")
+        assert [c["chunk_id"] for c in answer.citations] == [chunks[0].chunk_id, chunks[2].chunk_id]
+        assert captured[0].count("Nội dung trang hai.") == 1
+
+
+def test_rag_keeps_non_overlapping_docx_chunks_in_same_section(monkeypatch):
+    from qdrant_client import QdrantClient
+    import tempfile
+    from src.index import RetrievalIndex
+
+    chunks, nodes = build_hierarchy(
+        [
+            PageText(1, "Mục 1", "a1 a2 a3 a4 a5 a6 a7 a8"),
+            PageText(2, "Mục 1", "b1 b2 b3 b4 b5 b6 b7 b8"),
+            PageText(3, "Mục 1", "c1 c2 c3 c4 c5 c6 c7 c8"),
+        ],
+        doc_id="d1", course="M", source_type="docx", file_type="docx", chunk_tokens=8, overlap_tokens=0,
+    )
+    assert len(chunks) == 3
+    assert len({c.parent_id for c in chunks}) == 1
+    monkeypatch.setattr("src.index.embed_documents", lambda texts, _m: [[1.0, 0.0] for _ in texts])
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
+    with tempfile.TemporaryDirectory() as tmp:
+        index = RetrievalIndex.build(chunks, Path(tmp) / "idx", "whitespace", "api-model", qdrant_client=QdrantClient(":memory:"), hierarchy_nodes=nodes)
+        monkeypatch.setattr("src.rag.retrieve", lambda *_args: [
+            SearchResult(chunks[0], 0.9, 1, "dense"),
+            SearchResult(chunks[2], 0.8, 2, "dense"),
+        ])
+        client = SimpleNamespace(invoke=lambda msgs, **_kw: SimpleNamespace(text="Trả lời [1] [2].", usage_metadata={"input_tokens": 4, "output_tokens": 2}))
+        answer = answer_question("Hỏi", index, RagConfig(context_k=2, context_parent_words=10, use_reranker=False), client, "test")
+        assert [c["chunk_id"] for c in answer.citations] == [chunks[0].chunk_id, chunks[2].chunk_id]
+
+
+def test_grouped_citations_keep_valid_numbers_and_strip_invalid():
+    from src.rag import _valid_citations
+
+    r1 = SearchResult(Chunk("c1", "d1", "M", "slide", 1, "", "A"), 0.9, 1, "rrf")
+    r2 = SearchResult(Chunk("c2", "d1", "M", "slide", 2, "", "B"), 0.8, 2, "rrf")
+    cleaned, cited = _valid_citations("Ý một [1, 2], ý hai [1; 99], ý ba [99, 100].", [r1, r2])
+    assert "[1, 2]" in cleaned and "[1]" in cleaned and "99" not in cleaned and "100" not in cleaned
+    assert [c["number"] for c in cited] == [1, 2]
+
+    cleaned_semi, cited_semi = _valid_citations("So sánh [1; 2].", [r1, r2])
+    assert cleaned_semi == "So sánh [1, 2]."
+    assert [c["number"] for c in cited_semi] == [1, 2]
+
+    cleaned_bad, cited_bad = _valid_citations("Ngoài tài liệu [99, 100].", [r1, r2])
+    assert cleaned_bad == "Ngoài tài liệu."
+    assert cited_bad == []
+
+
+def test_rag_keeps_uncovered_third_page_without_repeating_middle_page(monkeypatch):
+    from qdrant_client import QdrantClient
+    import tempfile
+    from src.index import RetrievalIndex
+
+    chunks, nodes = build_hierarchy(
+        [
+            PageText(1, "Chương 1", "Nội dung trang một."),
+            PageText(2, "Chương 1", "Nội dung trang hai."),
+            PageText(3, "Chương 1", "Nội dung trang ba."),
+        ],
+        doc_id="d1", course="M", source_type="slide", chunk_tokens=50, overlap_tokens=0,
+    )
+    monkeypatch.setattr("src.index.embed_documents", lambda texts, _m: [[1.0, 0.0] for _ in texts])
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
+    with tempfile.TemporaryDirectory() as tmp:
+        index = RetrievalIndex.build(
+            chunks, Path(tmp) / "idx", "whitespace", "api-model",
+            qdrant_client=QdrantClient(":memory:"), hierarchy_nodes=nodes,
+        )
+        monkeypatch.setattr("src.rag.retrieve", lambda *_args: [
+            SearchResult(chunks[0], 0.95, 1, "dense"),
+            SearchResult(chunks[2], 0.85, 2, "dense"),
+        ])
+        captured = []
+        client = SimpleNamespace(
+            invoke=lambda msgs, **_kw: captured.append(msgs[1]["content"])
+            or SimpleNamespace(text="Trả lời [1] [2].", usage_metadata={"input_tokens": None, "output_tokens": None})
+        )
+        answer = answer_question(
+            "Hỏi", index, RagConfig(context_k=2, context_parent_words=200, use_reranker=False), client, "test",
+        )
+        assert [c["chunk_id"] for c in answer.citations] == [chunks[0].chunk_id, chunks[2].chunk_id]
+        assert "Nội dung trang ba." in captured[0]
+        assert captured[0].count("Nội dung trang hai.") == 1
+        assert answer.prompt_tokens == 0 and answer.completion_tokens == 0
+
+
+def test_docx_nfd_bold_numbered_heading_recognized(tmp_path):
+    import unicodedata
+
+    path = tmp_path / "nfd.docx"
+    document = Document()
+    bold_heading = document.add_paragraph()
+    bold_heading.add_run(unicodedata.normalize("NFD", "Chương 1")).bold = True
+    document.add_paragraph("Nội dung chương một.")
+    document.save(path)
+
+    pages = extract_document(path)
+    assert len(pages) == 1
+    assert pages[0].section == unicodedata.normalize("NFC", "Chương 1")
+    assert pages[0].text == "Nội dung chương một."
+
+
+def test_portrait_pdf_infers_structural_headings_without_bookmarks(tmp_path):
+    path = tmp_path / "portrait_lecture.pdf"
+    document = pymupdf.open()
+    page1 = document.new_page(width=595, height=842)
+    page1.insert_text((72, 120), "I. Overview of perception", fontsize=16)
+    page1.insert_text((72, 160), "Perception reflects objective reality in practice.", fontsize=11)
+    page2 = document.new_page(width=595, height=842)
+    page2.insert_text((72, 120), "Continuation of the same section.", fontsize=11)
+    document.save(path)
+    document.close()
+
+    pages = extract_document(path)
+    assert pages[0].section == "I. Overview of perception"
+    assert pages[1].section == "I. Overview of perception"
+
+
+def test_build_hierarchy_includes_course_and_title_context_header():
+    pages = [PageText(1, "", "Phạm trù thực tiễn là cơ sở của nhận thức.")]
+    chunks, nodes = build_hierarchy(
+        pages,
+        doc_id="d1",
+        course="Triết học Mác - Lênin",
+        source_type="textbook",
+        chunk_tokens=100,
+        overlap_tokens=10,
+        title="bai_giang_triet.pdf",
+        file_type="pdf",
+    )
+    assert chunks[0].section == ""
+    assert chunks[0].text.startswith("Triết học Mác - Lênin | bai_giang_triet.pdf\n")
+    validate_hierarchy(chunks, nodes)
+
+
+def test_ocr_config_falls_back_to_llm_env_and_accepts_dedicated_env(monkeypatch):
+    from src.documents import ocr_config
+
+    for key in ("OCR_API_KEY", "OCR_BASE_URL", "OCR_MODEL", "LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("LLM_API_KEY", "llm-key")
+    monkeypatch.setenv("LLM_BASE_URL", "https://llm.example/v1/chat/completions")
+    monkeypatch.setenv("LLM_MODEL", "vision-fallback")
+    assert ocr_config() == {
+        "api_key": "llm-key",
+        "base_url": "https://llm.example/v1",
+        "model": "vision-fallback",
+    }
+
+    monkeypatch.setenv("OCR_API_KEY", "ocr-key")
+    monkeypatch.setenv("OCR_BASE_URL", "https://ocr.example/v1/")
+    monkeypatch.setenv("OCR_MODEL", "ocr-vision-model")
+    assert ocr_config() == {
+        "api_key": "ocr-key",
+        "base_url": "https://ocr.example/v1",
+        "model": "ocr-vision-model",
+    }
+
+
+def test_pdf_uses_ocr_api_with_retry_when_page_has_no_text_layer(tmp_path, monkeypatch):
+    import io
+    import unicodedata
+    from urllib.error import URLError
+
+    path = tmp_path / "scanned.pdf"
+    doc = pymupdf.open()
+    doc.new_page(width=400, height=500)
+    doc.save(path)
+    doc.close()
+
+    monkeypatch.setenv("OCR_API_KEY", "ocr-secret")
+    monkeypatch.setenv("OCR_BASE_URL", "https://ocr.example/v1")
+    monkeypatch.setenv("OCR_MODEL", "vision-ocr")
+    monkeypatch.setattr("src.documents.time.sleep", lambda _s: None)
+    attempts = []
+
+    def fake_urlopen(request, timeout):
+        payload = json.loads(request.data)
+        attempts.append((request.full_url, request.get_header("Authorization"), payload["model"]))
+        assert payload["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+        assert timeout == 60
+        if len(attempts) == 1:
+            raise URLError("transient")
+        nfd_text = unicodedata.normalize("NFD", "Cân bằng lược đồ xám là phương pháp tăng cường độ tương phản ảnh.")
+        return io.BytesIO(json.dumps({"choices": [{"message": {"content": nfd_text}}]}).encode("utf-8"))
+
+    monkeypatch.setattr("src.documents.urlopen", fake_urlopen)
+    pages = extract_document(path)
+    assert len(attempts) == 2
+    assert attempts[0] == ("https://ocr.example/v1/chat/completions", "Bearer ocr-secret", "vision-ocr")
+    assert pages[0].text == unicodedata.normalize("NFC", "Cân bằng lược đồ xám là phương pháp tăng cường độ tương phản ảnh.")
+    assert pages[0].warning == ""
+
+
+def test_pdf_ocr_api_missing_config_sets_warning_without_crashing(tmp_path, monkeypatch):
+    path = tmp_path / "blank.pdf"
+    doc = pymupdf.open()
+    doc.new_page()
+    doc.save(path)
+    doc.close()
+
+    for key in ("OCR_API_KEY", "OCR_MODEL", "LLM_API_KEY", "LLM_MODEL", "OPENAI_API_KEY", "OPENAI_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    pages = extract_document(path)
+    assert pages[0].text == ""
+    assert "OCR API" in pages[0].warning

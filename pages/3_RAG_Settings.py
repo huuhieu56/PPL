@@ -1,6 +1,6 @@
 import streamlit as st
 
-from src.config import load_settings
+from src.config import default_rag_config, load_settings
 from src.models import RagConfig
 from src.ui import database, require_role
 
@@ -11,20 +11,25 @@ settings = load_settings()
 db = database()
 st.title("Cấu hình RAG")
 
+defaults = default_rag_config(model=settings.llm_model)
+methods = ["bm25", "dense", "rrf", "weighted", "adaptive"]
+default_method_index = methods.index(defaults.method) if defaults.method in methods else 2
+
 with st.form("rag_config"):
     name = st.text_input("Tên cấu hình", "hybrid-default")
-    method = st.selectbox("Phương pháp", ["bm25", "dense", "rrf", "weighted", "adaptive"], index=2)
-    use_reranker = st.checkbox("Dùng reranker", True)
-    top_l = st.number_input("Top-L mỗi retriever", 10, 500, 100)
-    rerank_n = st.number_input("Candidate rerank", 5, 100, 20)
-    context_k = st.number_input("Context chunks", 1, 20, 5)
-    context_parent_words = st.number_input("Ngữ cảnh cha tối đa (từ)", 450, 2000, 900, 50)
-    alpha = st.slider("Alpha BM25", 0.0, 1.0, 0.5, 0.05)
-    adaptive_beta = st.slider("Beta adaptive (tune trên dev)", -1.0, 1.0, 0.3, 0.05)
-    rrf_k = st.number_input("RRF k", 1, 200, 60)
-    threshold = st.number_input("Ngưỡng từ chối", value=0.0, format="%.4f")
-    model = st.text_input("LLM model", settings.llm_model)
-    temperature = st.number_input("Temperature", 0.0, 2.0, 0.0, 0.1)
+    method = st.selectbox("Phương pháp", methods, index=default_method_index)
+    use_reranker = st.checkbox("Dùng reranker", defaults.use_reranker)
+    top_l = st.number_input("Top-L mỗi retriever", 10, 500, int(defaults.top_l))
+    rerank_n = st.number_input("Candidate rerank", 5, 100, int(defaults.rerank_n))
+    context_k = st.number_input("Context chunks", 1, 20, int(defaults.context_k))
+    context_parent_words = st.number_input("Ngữ cảnh cha tối đa (từ)", 450, 2000, int(defaults.context_parent_words), 50)
+    alpha = st.slider("Alpha BM25", 0.0, 1.0, float(defaults.alpha), 0.05)
+    adaptive_beta = st.slider("Beta adaptive (tune trên dev)", -1.0, 1.0, float(defaults.adaptive_beta), 0.05)
+    rrf_k = st.number_input("RRF k", 1, 200, int(defaults.rrf_k))
+    threshold = st.number_input("Ngưỡng từ chối", value=float(defaults.refusal_threshold), format="%.4f")
+    st.caption("Reranker: 0–1 · Dense: -1–1 · RRF: 0–0.033 · Weighted/Adaptive: 0–1")
+    model = st.text_input("LLM model", defaults.model or settings.llm_model)
+    temperature = st.number_input("Temperature", 0.0, 2.0, float(defaults.temperature), 0.1)
     submitted = st.form_submit_button("Lưu cấu hình", type="primary")
 if submitted:
     if rerank_n > top_l or context_k > rerank_n:

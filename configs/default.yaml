@@ -1,13 +1,17 @@
+chunking:
+  chunk_words: 280
+  overlap_words: 50
+
 retrieval:
   method: rrf
   tokenizer: whitespace
   embedding_model: BAAI/bge-m3
   top_l: 100
-  rerank_n: 20
+  rerank_n: 40
   context_k: 5
   context_parent_words: 900
   alpha: 0.5
   adaptive_beta: 0.3
   rrf_k: 60
-  refusal_threshold: 0.0
+  refusal_threshold: 0.50
   use_reranker: true

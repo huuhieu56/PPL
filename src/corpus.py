@@ -33,6 +33,8 @@ def build_corpus(
     previous_dir: Path | None = None,
     index_identity: dict | None = None,
 ) -> CorpusBuildResult:
+    chunk_size = int(config["chunk_words"] if "chunk_words" in config else config["chunk_tokens"])
+    overlap_size = int(config["overlap_words"] if "overlap_words" in config else config["overlap_tokens"])
     cached_records: dict[str, dict] = {}
     cached_chunks: dict[str, list[Chunk]] = {}
     cached_nodes: dict[str, list[dict]] = {}
@@ -40,7 +42,7 @@ def build_corpus(
     if previous_dir and (previous_dir / "manifest.json").is_file():
         previous = json.loads((previous_dir / "manifest.json").read_text(encoding="utf-8"))
         previous_chunking = previous.get("chunking", "")
-        if previous.get("config") == config and previous_chunking in {"hierarchical-v8", "hierarchical-v9", "hierarchical-v10"}:
+        if previous.get("config") == config and previous_chunking == "hierarchical-v12":
             cached_records = {item["doc_id"]: item for item in previous["documents"]}
             for line in (previous_dir / "chunks.jsonl").read_text(encoding="utf-8").splitlines():
                 chunk = Chunk(**json.loads(line))
@@ -61,8 +63,7 @@ def build_corpus(
             "sha256": file_hash,
             **item_metadata,
         }
-        unchanged_parser = (previous_chunking == "hierarchical-v10" or previous_chunking == "hierarchical-v9" and path.suffix.lower() != ".pptx" or previous_chunking == "hierarchical-v8" and path.suffix.lower() == ".docx")
-        if cached_records.get(doc_id) == record and cached_chunks.get(doc_id) and cached_nodes.get(doc_id) and unchanged_parser:
+        if cached_records.get(doc_id) == record and cached_chunks.get(doc_id) and cached_nodes.get(doc_id) and previous_chunking == "hierarchical-v12":
             chunks, nodes = cached_chunks[doc_id], cached_nodes[doc_id]
         else:
             pages = extract_document(path)
@@ -71,8 +72,8 @@ def build_corpus(
                 doc_id=doc_id,
                 course=item_metadata["course"],
                 source_type=item_metadata["source_type"],
-                chunk_tokens=int(config["chunk_tokens"]),
-                overlap_tokens=int(config["overlap_tokens"]),
+                chunk_tokens=chunk_size,
+                overlap_tokens=overlap_size,
                 title=path.name,
                 file_type=path.suffix.lower().lstrip("."),
             )
@@ -82,7 +83,7 @@ def build_corpus(
         all_nodes.extend(nodes)
         manifest_items.append(record)
 
-    manifest = {"documents": manifest_items, "config": config, "chunking": "hierarchical-v10"}
+    manifest = {"documents": manifest_items, "config": config, "chunking": "hierarchical-v12"}
     if index_identity is not None:
         manifest["index_identity"] = index_identity
     manifest_json = json.dumps(manifest, ensure_ascii=False, sort_keys=True)
@@ -102,6 +103,24 @@ def build_corpus(
     hierarchy_path.write_text(hierarchy_jsonl, encoding="utf-8")
     (output_dir / "manifest.json").write_text(manifest_json, encoding="utf-8")
     return CorpusBuildResult(version_id, chunks_path, hierarchy_path, len(all_chunks), manifest_hash)
+
+
+def _prune_versions(settings, database, keep_version: str | None) -> bool:
+    old_versions = [version for version in database.list_corpus_versions() if version != keep_version]
+    if not old_versions:
+        return False
+    client = index_module.make_qdrant_client()
+    for version in old_versions:
+        if not re.fullmatch(r"[0-9a-f]{16}", version):
+            raise ValueError(f"Unsafe corpus version ID: {version}")
+        collection = f"ppl_{version}"
+        if client.collection_exists(collection):
+            client.delete_collection(collection)
+        for folder in ("indexes", "processed"):
+            directory = settings.data_dir / folder / version
+            if directory.exists():
+                shutil.rmtree(directory)
+    return True
 
 
 def index_corpus(
@@ -128,9 +147,17 @@ def index_corpus(
                 raise
             shutil.rmtree(index_dir)
     if not index_dir.exists():
+        reuse_collection = None
+        if active and active.get("version_id"):
+            prev_meta_path = settings.data_dir / "indexes" / active["version_id"] / "index_meta.json"
+            if prev_meta_path.is_file():
+                prev_meta = json.loads(prev_meta_path.read_text(encoding="utf-8"))
+                if prev_meta.get("embedding_config") == identity["embedding"]:
+                    reuse_collection = prev_meta.get("collection")
         RetrievalIndex.build(
             chunks, index_dir, retrieval["tokenizer"], embedding_model,
             hierarchy_nodes=nodes,
+            reuse_collection=reuse_collection,
         )
     manifest = json.loads((corpus.chunks_path.parent / "manifest.json").read_text(encoding="utf-8"))
     paths_by_hash = {hashlib.sha256(path.read_bytes()).hexdigest(): str(path) for path in files}
@@ -143,6 +170,8 @@ def index_corpus(
         "chunk_count": len(chunks),
         "node_count": len(nodes),
     })
+    if _prune_versions(settings, database, corpus.version_id):
+        database.prune_corpus_versions(corpus.version_id)
     return corpus
 
 
@@ -166,19 +195,7 @@ def remove_document(doc_id: str, settings, database, chunking: dict, retrieval: 
         }
         keep_version = index_corpus(paths, metadata, settings, database, chunking, retrieval).version_id
 
-    client = index_module.make_qdrant_client()
-    for version in database.list_corpus_versions():
-        if version == keep_version:
-            continue
-        if not re.fullmatch(r"[0-9a-f]{16}", version):
-            raise ValueError(f"Unsafe corpus version ID: {version}")
-        collection = f"ppl_{version}"
-        if client.collection_exists(collection):
-            client.delete_collection(collection)
-        for folder in ("indexes", "processed"):
-            directory = settings.data_dir / folder / version
-            if directory.exists():
-                shutil.rmtree(directory)
+    _prune_versions(settings, database, keep_version)
 
     database.finish_document_removal(doc_id, keep_version)
     managed_source = source.is_relative_to((settings.data_dir / "raw").resolve())

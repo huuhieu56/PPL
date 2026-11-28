@@ -27,4 +27,5 @@ runs/
 /eval/*
 !/eval/*.py
 !/eval/*.md
+!/eval/unanswerable_seed.jsonl
 /data/**/*.pdf

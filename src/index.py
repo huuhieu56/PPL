@@ -1,18 +1,23 @@
 import json
+import logging
 import os
 import re
 import shutil
 import tempfile
+import threading
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from qdrant_client import QdrantClient, models
 from rank_bm25 import BM25L
 
-from src.embeddings import DEFAULT_BGE_M3_REVISION, embed_documents, embed_query, embedding_config
-from src.chunking import tokenize_vi, validate_hierarchy
+from src.embeddings import embed_documents, embed_query, embedding_config
+from src.chunking import tokenize_vi, tokenize_vi_unaccented, validate_hierarchy
 from src.models import Chunk
+
+_keepalive_lock = threading.Lock()
+_keepalive_stop: threading.Event | None = None
 
 
 def make_qdrant_client() -> QdrantClient:
@@ -20,6 +25,50 @@ def make_qdrant_client() -> QdrantClient:
         url=os.getenv("QDRANT_URL", "http://127.0.0.1:6333"),
         api_key=os.getenv("QDRANT_API_KEY") or None,
     )
+
+
+def ping_qdrant(client: QdrantClient | None = None) -> bool:
+    try:
+        (client or make_qdrant_client()).get_collections()
+        return True
+    except Exception:
+        logging.warning("Qdrant keepalive ping failed", exc_info=True)
+        return False
+
+
+def start_qdrant_keepalive(
+    interval_hours: float | None = None,
+    client_factory=make_qdrant_client,
+) -> threading.Event | None:
+    """Start a single daemon thread that periodically pings remote Qdrant Cloud."""
+    global _keepalive_stop
+    url = os.getenv("QDRANT_URL", "http://127.0.0.1:6333").strip()
+    if interval_hours is None:
+        raw = os.getenv("QDRANT_KEEPALIVE_HOURS", "").strip()
+        if raw:
+            interval_hours = float(raw)
+        elif url.lower().startswith("https://"):
+            interval_hours = 6.0
+        else:
+            return None
+    if interval_hours <= 0:
+        return None
+    interval_seconds = interval_hours * 3600.0
+    with _keepalive_lock:
+        if _keepalive_stop is not None and not _keepalive_stop.is_set():
+            return _keepalive_stop
+        stop_event = threading.Event()
+
+        def _loop() -> None:
+            while not stop_event.wait(interval_seconds):
+                try:
+                    ping_qdrant(client_factory())
+                except Exception:
+                    logging.warning("Qdrant keepalive client creation failed", exc_info=True)
+
+        threading.Thread(target=_loop, name="qdrant-keepalive", daemon=True).start()
+        _keepalive_stop = stop_event
+        return stop_event
 
 
 @dataclass
@@ -33,6 +82,9 @@ class RetrievalIndex:
     embedding_revision: str | None = None
     hierarchy: dict[str, dict] | None = None
     doc_ids: tuple[str, ...] = ()
+    bm25_folded: BM25L | None = None
+    _scoped_cache: dict[tuple[str, ...], tuple[BM25L, BM25L]] = field(default_factory=dict, repr=False, compare=False)
+    _scoped_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def scoped(self, doc_ids: tuple[str, ...]) -> "RetrievalIndex":
         if not doc_ids:
@@ -40,9 +92,25 @@ class RetrievalIndex:
         selected = set(doc_ids)
         if not selected <= {chunk.doc_id for chunk in self.chunks.values()}:
             raise ValueError("Selected documents are not in this index")
-        chunks = {key: chunk for key, chunk in self.chunks.items() if chunk.doc_id in selected}
-        return replace(self, chunks=chunks, doc_ids=tuple(sorted(selected)),
-                       bm25=BM25L([tokenize_vi(chunk.text, self.tokenizer_mode) for chunk in chunks.values()]))
+        key = tuple(sorted(selected))
+        chunks = {chunk_id: chunk for chunk_id, chunk in self.chunks.items() if chunk.doc_id in selected}
+        with self._scoped_lock:
+            if key in self._scoped_cache:
+                pair = self._scoped_cache.pop(key)
+                self._scoped_cache[key] = pair
+                return replace(self, chunks=chunks, doc_ids=key, bm25=pair[0], bm25_folded=pair[1])
+        bm25 = BM25L([tokenize_vi(chunk.text, self.tokenizer_mode) for chunk in chunks.values()])
+        bm25_folded = BM25L([tokenize_vi_unaccented(chunk.text, self.tokenizer_mode) for chunk in chunks.values()])
+        pair = (bm25, bm25_folded)
+        with self._scoped_lock:
+            if key in self._scoped_cache:
+                pair = self._scoped_cache.pop(key)
+                self._scoped_cache[key] = pair
+            else:
+                if len(self._scoped_cache) >= 8:
+                    self._scoped_cache.pop(next(iter(self._scoped_cache)))
+                self._scoped_cache[key] = pair
+        return replace(self, chunks=chunks, doc_ids=key, bm25=pair[0], bm25_folded=pair[1])
 
     @classmethod
     def build(
@@ -53,6 +121,7 @@ class RetrievalIndex:
         embedding_model: str,
         qdrant_client: QdrantClient | None = None,
         hierarchy_nodes: list[dict] | None = None,
+        reuse_collection: str | None = None,
     ) -> "RetrievalIndex":
         if hierarchy_nodes is None and any(chunk.parent_id for chunk in chunks):
             raise ValueError("Parented chunks require hierarchy nodes")
@@ -64,25 +133,55 @@ class RetrievalIndex:
         target.parent.mkdir(parents=True, exist_ok=True)
         hierarchy = validate_hierarchy(chunks, hierarchy_nodes) if hierarchy_nodes is not None else None
         tokens = [tokenize_vi(chunk.text, tokenizer_mode) for chunk in chunks]
-        revision = DEFAULT_BGE_M3_REVISION if embedding_model == "BAAI/bge-m3" else None
+        folded_tokens = [tokenize_vi_unaccented(chunk.text, tokenizer_mode) for chunk in chunks]
         client = qdrant_client or make_qdrant_client()
         collection = "ppl_" + re.sub(r"[^A-Za-z0-9_]", "_", target.name)
         if client.collection_exists(collection):
             raise FileExistsError(f"Qdrant collection already exists: {collection}")
-        vectors = embed_documents([chunk.text for chunk in chunks], embedding_model, revision)
-        if len(vectors) != len(chunks):
-            raise ValueError("Embedding API returned an unexpected number of vectors")
+        point_ids = [str(uuid.uuid5(uuid.NAMESPACE_URL, chunk.chunk_id)) for chunk in chunks]
+        reused_vectors: dict[str, list[float]] = {}
+        if reuse_collection and client.collection_exists(reuse_collection):
+            for start in range(0, len(point_ids), 128):
+                batch_ids = point_ids[start : start + 128]
+                records = client.retrieve(
+                    reuse_collection,
+                    ids=batch_ids,
+                    with_vectors=True,
+                    with_payload=False,
+                )
+                for record in records:
+                    if record.vector is not None:
+                        reused_vectors[str(record.id)] = (
+                            record.vector.tolist() if hasattr(record.vector, "tolist") else list(record.vector)
+                        )
+        missing_indices = [idx for idx, pid in enumerate(point_ids) if pid not in reused_vectors]
+        if missing_indices:
+            new_vectors = embed_documents([chunks[idx].text for idx in missing_indices], embedding_model)
+            if len(new_vectors) != len(missing_indices):
+                raise ValueError("Embedding API returned an unexpected number of vectors")
+            for idx, vector in zip(missing_indices, new_vectors):
+                reused_vectors[point_ids[idx]] = vector.tolist() if hasattr(vector, "tolist") else list(vector)
+        vectors = [reused_vectors[pid] for pid in point_ids]
         staging = Path(tempfile.mkdtemp(prefix=f".{target.name}-", dir=target.parent))
         created = False
         try:
             client.create_collection(collection, vectors_config=models.VectorParams(size=len(vectors[0]), distance=models.Distance.COSINE))
             created = True
+            client.create_payload_index(
+                collection,
+                field_name="doc_id",
+                field_schema=models.PayloadSchemaType.KEYWORD,
+            )
             for start in range(0, len(chunks), 32):
                 points = []
-                for chunk, vector in zip(chunks[start : start + 32], vectors[start : start + 32]):
+                for chunk, pid, vector in zip(
+                    chunks[start : start + 32],
+                    point_ids[start : start + 32],
+                    vectors[start : start + 32],
+                ):
                     points.append(models.PointStruct(
-                        id=str(uuid.uuid5(uuid.NAMESPACE_URL, chunk.chunk_id)),
-                        vector=vector.tolist() if hasattr(vector, "tolist") else list(vector),
+                        id=pid,
+                        vector=vector,
                         payload={"chunk_id": chunk.chunk_id, "doc_id": chunk.doc_id},
                     ))
                 client.upsert(
@@ -103,7 +202,7 @@ class RetrievalIndex:
                 json.dumps({
                     "tokenizer_mode": tokenizer_mode,
                     "embedding_model": embedding_model,
-                    "embedding_revision": revision,
+                    "embedding_revision": None,
                     "embedding_config": embedding_config(embedding_model),
                     "chunk_count": len(chunks),
                     "collection": collection,
@@ -125,8 +224,9 @@ class RetrievalIndex:
             client,
             collection,
             embedding_model,
-            revision,
+            None,
             hierarchy,
+            bm25_folded=BM25L(folded_tokens),
         )
 
     @classmethod
@@ -143,6 +243,7 @@ class RetrievalIndex:
         if meta["hierarchy_node_count"] is None and any(chunk.parent_id for chunk in chunks):
             raise ValueError("Parented chunks require hierarchy nodes")
         tokens = [tokenize_vi(chunk.text, meta["tokenizer_mode"]) for chunk in chunks]
+        folded_tokens = [tokenize_vi_unaccented(chunk.text, meta["tokenizer_mode"]) for chunk in chunks]
         expected = meta["embedding_config"]
         if expected != embedding_config(os.getenv("EMBEDDING_MODEL") or meta["embedding_model"]):
             raise ValueError("Embedding configuration differs from this index; rebuild the corpus")
@@ -160,16 +261,22 @@ class RetrievalIndex:
             client,
             meta["collection"],
             meta["embedding_model"],
-            meta["embedding_revision"],
+            meta.get("embedding_revision"),
             hierarchy=hierarchy,
+            bm25_folded=BM25L(folded_tokens),
         )
 
-    def expand_chunk(self, chunk: Chunk, max_words: int = 900) -> Chunk:
+    def expand_chunk_with_coverage(
+        self,
+        chunk: Chunk,
+        max_words: int = 900,
+        exclude_node_ids: frozenset[str] | set[str] | None = None,
+    ) -> tuple[Chunk, frozenset[str]]:
         if max_words <= 0:
             raise ValueError("max_words must be positive")
         parent = (self.hierarchy or {}).get(chunk.parent_id)
         if parent is None:
-            return chunk
+            return chunk, frozenset()
         siblings = [self.chunks[child_id] for child_id in parent["children"] if child_id in self.chunks]
         position = next(index for index, sibling in enumerate(siblings) if sibling.chunk_id == chunk.chunk_id)
         start, end = chunk.word_start, chunk.word_end
@@ -193,7 +300,11 @@ class RetrievalIndex:
                 left -= 1
             else:
                 right += 1
-        body = " ".join(parent["text"].split()[start:end])
+        parent_words = parent["text"].split()
+        body = " ".join(parent_words[start:end])
+        covered: set[str] = set()
+        if parent["kind"] == "page" and start == 0 and end >= len(parent_words):
+            covered.add(parent["node_id"])
         page_start = min(item.page for item in selected)
         page_end = max(item.page_end or item.page for item in selected)
         section = (self.hierarchy or {}).get(parent["parent_id"])
@@ -206,6 +317,8 @@ class RetrievalIndex:
                 if not 0 <= adjacent < len(pages):
                     continue
                 page = pages[adjacent]
+                if exclude_node_ids and page["node_id"] in exclude_node_ids:
+                    continue
                 if not page["text"] or used + len(page["text"].split()) > max_words:
                     continue
                 if side == "left":
@@ -214,19 +327,28 @@ class RetrievalIndex:
                 else:
                     parts.append(page["text"])
                     page_end = max(page_end, int(page["title"].split()[-1]))
+                covered.add(page["node_id"])
                 used += len(page["text"].split())
             body = " ".join(parts)
         text = f"{chunk.section}\n{body}" if chunk.section else body
-        return replace(chunk, text=text, page=page_start, page_end=page_end, word_start=start, word_end=end)
+        return replace(chunk, text=text, page=page_start, page_end=page_end, word_start=start, word_end=end), frozenset(covered)
+
+    def expand_chunk(self, chunk: Chunk, max_words: int = 900) -> Chunk:
+        return self.expand_chunk_with_coverage(chunk, max_words)[0]
 
     def sparse_scores(self, query: str, limit: int) -> dict[str, float]:
         identifiers = list(self.chunks)
-        values = self.bm25.get_scores(tokenize_vi(query, self.tokenizer_mode))
+        accented = self.bm25.get_scores(tokenize_vi(query, self.tokenizer_mode))
+        if self.bm25_folded is not None:
+            folded = self.bm25_folded.get_scores(tokenize_vi_unaccented(query, self.tokenizer_mode))
+            values = [0.65 * float(a) + 0.35 * float(f) for a, f in zip(accented, folded)]
+        else:
+            values = [float(a) for a in accented]
         order = sorted(range(len(values)), key=lambda index: -values[index])[:limit]
-        return {identifiers[index]: float(values[index]) for index in order if values[index] > 0}
+        return {identifiers[index]: values[index] for index in order if values[index] > 0}
 
     def dense_scores(self, query: str, limit: int) -> dict[str, float]:
-        vector = embed_query(query, self.embedding_model, self.embedding_revision)
+        vector = embed_query(query, self.embedding_model)
         points = self.qdrant.query_points(
             collection_name=self.collection,
             query=vector.tolist() if hasattr(vector, "tolist") else list(vector),

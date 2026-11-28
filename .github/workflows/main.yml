@@ -29,20 +29,21 @@ jobs:
           VM_HOST: ${{ secrets.VM_HOST }}
           VM_USER: ${{ secrets.VM_USER }}
           VM_SSH_KEY: ${{ secrets.VM_SSH_KEY }}
-          APP_ENV: ${{ secrets.APP_ENV }}
         run: |
           set -euo pipefail
-          : "${VM_HOST:?Set VM_HOST}" "${VM_USER:?Set VM_USER}" "${VM_SSH_KEY:?Set VM_SSH_KEY}" "${APP_ENV:?Set APP_ENV}"
+          : "${VM_HOST:?Set VM_HOST}" "${VM_USER:?Set VM_USER}" "${VM_SSH_KEY:?Set VM_SSH_KEY}"
           install -m 700 -d "$HOME/.ssh"
           printf '%s\n' "$VM_SSH_KEY" > "$HOME/.ssh/id_ed25519"
           chmod 600 "$HOME/.ssh/id_ed25519"
           docker save "ppl-rag:$GITHUB_SHA" | gzip -1 > "ppl-rag-image-$GITHUB_SHA.tar.gz"
-          scp -o StrictHostKeyChecking=accept-new compose.yaml Caddyfile "ppl-rag-image-$GITHUB_SHA.tar.gz" "$VM_USER@$VM_HOST:/opt/ppl-rag/"
-          printf '%s\n' "$APP_ENV" | ssh "$VM_USER@$VM_HOST" 'umask 077; cat > /opt/ppl-rag/.env.next && mv -f /opt/ppl-rag/.env.next /opt/ppl-rag/.env'
+          scp -o StrictHostKeyChecking=accept-new compose.yaml Caddyfile .env.example "ppl-rag-image-$GITHUB_SHA.tar.gz" "$VM_USER@$VM_HOST:/opt/ppl-rag/"
           ssh "$VM_USER@$VM_HOST" "IMAGE_TAG=$GITHUB_SHA sh -se" <<'REMOTE'
+          set -eu
           cd /opt/ppl-rag
+          test -f /opt/ppl-rag/.env || { echo "Missing /opt/ppl-rag/.env on VM (copy from .env.example)" >&2; exit 1; }
           docker load -i "ppl-rag-image-$IMAGE_TAG.tar.gz"
           rm -f "ppl-rag-image-$IMAGE_TAG.tar.gz"
           docker compose -p ppl-rag up -d --no-build --remove-orphans
+          docker image prune -a -f
           docker compose -p ppl-rag ps
           REMOTE

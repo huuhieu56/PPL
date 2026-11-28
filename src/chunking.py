@@ -1,21 +1,30 @@
 import hashlib
 import re
+import unicodedata
 
 from src.documents import PageText
 from src.models import Chunk
 
 
-def tokenize_vi(text: str, mode: str = "whitespace") -> list[str]:
-    normalized = re.sub(r"\s+", " ", text.lower()).strip()
-    if not normalized:
-        return []
-    if mode == "whitespace":
-        return normalized.split()
-    if mode == "pyvi":
-        from pyvi import ViTokenizer
+def normalize_vi(text: str) -> str:
+    return unicodedata.normalize("NFC", text)
 
-        return ViTokenizer.tokenize(normalized).split()
+
+def strip_accents_vi(text: str) -> str:
+    decomposed = unicodedata.normalize("NFD", normalize_vi(text))
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return stripped.replace("đ", "d").replace("Đ", "D")
+
+
+def tokenize_vi(text: str, mode: str = "whitespace") -> list[str]:
+    normalized = normalize_vi(text).lower()
+    if mode == "whitespace":
+        return re.findall(r"[^\W_]+(?:[-/][^\W_]+)*", normalized, flags=re.UNICODE)
     raise ValueError(f"Unsupported tokenizer mode: {mode}")
+
+
+def tokenize_vi_unaccented(text: str, mode: str = "whitespace") -> list[str]:
+    return tokenize_vi(strip_accents_vi(text), mode)
 
 
 def validate_hierarchy(chunks: list[Chunk], nodes: list[dict]) -> dict[str, dict]:
@@ -118,13 +127,15 @@ def build_hierarchy(
             nodes[parent_id]["children"].append(node_id)
         return node_id
 
-    root_id = add_node("document", title, None)
+    root_id = add_node("document", normalize_vi(title), None)
     section_stack: list[tuple[str, str]] = []
     locator = "Đoạn" if file_type == "docx" or source_type == "docx" else "Trang"
     for page in pages:
-        if not page.text.strip():
+        text = normalize_vi(page.text)
+        if not text.strip():
             continue
-        parts = [re.sub(r"\s*\((?:cont\.?|tiếp|tt\.?)\)\s*$", "", part, flags=re.I).strip() for part in page.section.split(" > ") if part.strip()]
+        section = normalize_vi(page.section)
+        parts = [re.sub(r"\s*\((?:cont\.?|tiếp|tt\.?)\)\s*$", "", part, flags=re.I).strip() for part in section.split(" > ") if part.strip()]
         shared = 0
         while shared < min(len(parts), len(section_stack)) and parts[shared] == section_stack[shared][0]:
             shared += 1
@@ -138,7 +149,7 @@ def build_hierarchy(
             else add_node("page", f"{locator} {page.page}", parent_id, nodes[parent_id]["path"])
         )
         start = len(words_by_node[target_id])
-        words_by_node[target_id].extend((word, page.page) for word in f"[{locator} {page.page}] {page.text}".split())
+        words_by_node[target_id].extend((word, page.page) for word in text.split())
         spans_by_node[target_id].append((start, len(words_by_node[target_id])))
 
     chunks: list[Chunk] = []
@@ -153,7 +164,17 @@ def build_hierarchy(
             if not body:
                 continue
             section = node["path"]
-            text = f"{section}\n{body}" if section else body
+            context_parts = [
+                part
+                for part in (
+                    normalize_vi(course).strip(),
+                    normalize_vi(title).strip(),
+                    section,
+                )
+                if part
+            ]
+            context_header = " | ".join(dict.fromkeys(context_parts))
+            text = f"{context_header}\n{body}" if context_header else body
             first_page, last_page = window[0][1], window[-1][1]
             digest = hashlib.sha256(
                 f"{doc_id}|{node_id}|{start}|{text}".encode()

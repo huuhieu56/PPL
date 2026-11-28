@@ -14,8 +14,9 @@ st.set_page_config(page_title="Quản lý tài liệu", page_icon="📚", layout
 require_role("admin")
 settings = load_settings()
 db = database()
-retrieval = load_yaml("configs/default.yaml")["retrieval"]
-chunking = {"chunk_tokens": 450, "overlap_tokens": 75}
+cfg = load_yaml("configs/default.yaml")
+retrieval = cfg["retrieval"]
+chunking = cfg["chunking"]
 active = db.get_active_corpus()
 st.title("Quản lý tài liệu")
 
