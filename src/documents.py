@@ -1,14 +1,95 @@
+import base64
+import json
+import os
 import re
+import time
 import unicodedata
-from statistics import median
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import median
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 import pymupdf
 from docx import Document
 from docx.table import Table
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE
+
+_OCR_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+_OCR_MAX_RETRIES = 2
+_OCR_PROMPT = (
+    "Trích xuất nguyên văn toàn bộ chữ tiếng Việt, tiếng Anh và công thức toán "
+    "(viết công thức bằng $...$ hoặc $$...$$) có trong trang tài liệu này. "
+    "Chỉ trả về văn bản trích xuất theo đúng thứ tự đọc, không giải thích, không tóm tắt, "
+    "không thêm nội dung ngoài trang. Nếu trang chỉ có hình vẽ/ảnh minh họa không có chữ đáng kể, "
+    "trả về chuỗi rỗng."
+)
+
+
+def ocr_config() -> dict[str, str]:
+    api_key = (os.getenv("OCR_API_KEY") or os.getenv("LLM_API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
+    base_url = (
+        os.getenv("OCR_BASE_URL")
+        or os.getenv("LLM_BASE_URL")
+        or os.getenv("OPENAI_BASE_URL")
+        or "https://api.openai.com/v1"
+    ).strip().rstrip("/")
+    if base_url.endswith("/chat/completions"):
+        base_url = base_url[: -len("/chat/completions")]
+    model = (os.getenv("OCR_MODEL") or os.getenv("LLM_MODEL") or os.getenv("OPENAI_MODEL") or "").strip()
+    if not api_key or not model:
+        raise RuntimeError("OCR_API_KEY/LLM_API_KEY and OCR_MODEL/LLM_MODEL are required for API OCR")
+    return {"api_key": api_key, "base_url": base_url, "model": model}
+
+
+def _ocr_page_via_api(page) -> str:
+    cfg = ocr_config()
+    png_bytes = page.get_pixmap(dpi=150).tobytes("png")
+    encoded = base64.b64encode(png_bytes).decode("ascii")
+    payload = json.dumps({
+        "model": cfg["model"],
+        "temperature": 0,
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": _OCR_PROMPT},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{encoded}"}},
+                ],
+            }
+        ],
+    }).encode("utf-8")
+    request = Request(
+        f"{cfg['base_url']}/chat/completions",
+        data=payload,
+        headers={
+            "Authorization": f"Bearer {cfg['api_key']}",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    data = None
+    for attempt in range(_OCR_MAX_RETRIES + 1):
+        try:
+            with urlopen(request, timeout=60) as response:
+                data = json.load(response)
+            break
+        except HTTPError as error:
+            if error.code in _OCR_RETRYABLE_STATUS and attempt < _OCR_MAX_RETRIES:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            raise RuntimeError(f"OCR API HTTP {error.code}") from error
+        except (URLError, TimeoutError) as error:
+            if attempt < _OCR_MAX_RETRIES:
+                time.sleep(0.5 * (2 ** attempt))
+                continue
+            raise RuntimeError(f"OCR API request failed: {error}") from error
+    choices = (data or {}).get("choices") or []
+    content = (choices[0].get("message", {}).get("content") or "") if choices else ""
+    if isinstance(content, list):
+        content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    return unicodedata.normalize("NFC", str(content).strip())
 
 
 @dataclass(frozen=True)
@@ -154,16 +235,13 @@ def _extract_pdf(path: Path) -> list[PageText]:
             image_area = max((rect.get_area() for image in images for rect in page.get_image_rects(image[0])), default=0)
             if not text or (len(text.split()) < 20 and image_area >= page.rect.get_area() * 0.25):
                 try:
-                    ocr_text = unicodedata.normalize(
-                        "NFC",
-                        page.get_text("text", textpage=page.get_textpage_ocr(language="vie+eng", dpi=300)).strip(),
-                    )
+                    ocr_text = _ocr_page_via_api(page)
                     if len(ocr_text) > len(text) and usable_ocr(ocr_text):
                         text = ocr_text
                     elif len(ocr_text) > len(text):
                         warning = "OCR bỏ qua vì kết quả giống nhiễu từ hình/sơ đồ."
                 except RuntimeError:
-                    warning = "Trang không có text layer và OCR không khả dụng."
+                    warning = "Trang không có text layer và OCR API không khả dụng."
             pages.append(
                 PageText(
                     number,

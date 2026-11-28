@@ -13,7 +13,6 @@ os.environ['RAGAS_DO_NOT_TRACK'] = 'true'
 # Ragas invokes asyncio.run between stages; keep its HTTP client on one loop.
 import nest_asyncio
 nest_asyncio.apply()
-os.environ.setdefault('TESSDATA_PREFIX', '/usr/share/tesseract-ocr/4.00/tessdata')
 from dotenv import load_dotenv
 load_dotenv(ROOT / '.env', override=False)
 

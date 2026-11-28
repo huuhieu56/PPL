@@ -708,3 +708,76 @@ def test_build_hierarchy_includes_course_and_title_context_header():
     assert chunks[0].section == ""
     assert chunks[0].text.startswith("Triết học Mác - Lênin | bai_giang_triet.pdf\n")
     validate_hierarchy(chunks, nodes)
+
+
+def test_ocr_config_falls_back_to_llm_env_and_accepts_dedicated_env(monkeypatch):
+    from src.documents import ocr_config
+
+    for key in ("OCR_API_KEY", "OCR_BASE_URL", "OCR_MODEL", "LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("LLM_API_KEY", "llm-key")
+    monkeypatch.setenv("LLM_BASE_URL", "https://llm.example/v1/chat/completions")
+    monkeypatch.setenv("LLM_MODEL", "vision-fallback")
+    assert ocr_config() == {
+        "api_key": "llm-key",
+        "base_url": "https://llm.example/v1",
+        "model": "vision-fallback",
+    }
+
+    monkeypatch.setenv("OCR_API_KEY", "ocr-key")
+    monkeypatch.setenv("OCR_BASE_URL", "https://ocr.example/v1/")
+    monkeypatch.setenv("OCR_MODEL", "ocr-vision-model")
+    assert ocr_config() == {
+        "api_key": "ocr-key",
+        "base_url": "https://ocr.example/v1",
+        "model": "ocr-vision-model",
+    }
+
+
+def test_pdf_uses_ocr_api_with_retry_when_page_has_no_text_layer(tmp_path, monkeypatch):
+    import io
+    import unicodedata
+    from urllib.error import URLError
+
+    path = tmp_path / "scanned.pdf"
+    doc = pymupdf.open()
+    doc.new_page(width=400, height=500)
+    doc.save(path)
+    doc.close()
+
+    monkeypatch.setenv("OCR_API_KEY", "ocr-secret")
+    monkeypatch.setenv("OCR_BASE_URL", "https://ocr.example/v1")
+    monkeypatch.setenv("OCR_MODEL", "vision-ocr")
+    monkeypatch.setattr("src.documents.time.sleep", lambda _s: None)
+    attempts = []
+
+    def fake_urlopen(request, timeout):
+        payload = json.loads(request.data)
+        attempts.append((request.full_url, request.get_header("Authorization"), payload["model"]))
+        assert payload["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
+        assert timeout == 60
+        if len(attempts) == 1:
+            raise URLError("transient")
+        nfd_text = unicodedata.normalize("NFD", "Cân bằng lược đồ xám là phương pháp tăng cường độ tương phản ảnh.")
+        return io.BytesIO(json.dumps({"choices": [{"message": {"content": nfd_text}}]}).encode("utf-8"))
+
+    monkeypatch.setattr("src.documents.urlopen", fake_urlopen)
+    pages = extract_document(path)
+    assert len(attempts) == 2
+    assert attempts[0] == ("https://ocr.example/v1/chat/completions", "Bearer ocr-secret", "vision-ocr")
+    assert pages[0].text == unicodedata.normalize("NFC", "Cân bằng lược đồ xám là phương pháp tăng cường độ tương phản ảnh.")
+    assert pages[0].warning == ""
+
+
+def test_pdf_ocr_api_missing_config_sets_warning_without_crashing(tmp_path, monkeypatch):
+    path = tmp_path / "blank.pdf"
+    doc = pymupdf.open()
+    doc.new_page()
+    doc.save(path)
+    doc.close()
+
+    for key in ("OCR_API_KEY", "OCR_MODEL", "LLM_API_KEY", "LLM_MODEL", "OPENAI_API_KEY", "OPENAI_MODEL"):
+        monkeypatch.delenv(key, raising=False)
+    pages = extract_document(path)
+    assert pages[0].text == ""
+    assert "OCR API" in pages[0].warning

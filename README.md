@@ -15,6 +15,7 @@ conda run -n ppl-rag streamlit run app.py
 - **LLM API**: `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` (OpenAI-compatible `/v1`).
 - **Embedding API**: `EMBEDDING_API_KEY`, `EMBEDDING_BASE_URL`, `EMBEDDING_MODEL` (OpenAI-compatible `/v1`).
 - **Rerank API**: `RERANK_API_KEY` (tùy chọn, fallback về `EMBEDDING_API_KEY`), `RERANK_BASE_URL`, `RERANK_MODEL` (mặc định OpenRouter `voyageai/rerank-2.5-lite`).
+- **OCR API (PDF scan)**: `OCR_API_KEY`, `OCR_BASE_URL`, `OCR_MODEL` (tùy chọn, mặc định fallback về cấu hình `LLM_*`; không cần cài Tesseract local).
 - **Qdrant**: `QDRANT_URL`, `QDRANT_API_KEY`.
 - **Tài khoản seed**: `ADMIN_USERNAME`/`ADMIN_PASSWORD`, `STUDENT_USERNAME`/`STUDENT_PASSWORD`.
 
