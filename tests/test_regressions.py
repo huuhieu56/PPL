@@ -170,7 +170,7 @@ def test_chat_history_is_private_to_its_owner(tmp_path):
     assert [s["session_id"] for s in db.list_chat_sessions("student-a", "corpus-1", ("d1", "d2"))] == ["scoped"]
 
 
-@pytest.mark.parametrize("text", ["", "Tự bịa một đáp án.", "Đáp án [99].", rag.REFUSAL_TEXT])
+@pytest.mark.parametrize("text", ["", "Tự bịa một đáp án.", "Đáp án [99].", "Đáp án [99, 100].", rag.REFUSAL_TEXT])
 def test_generated_answer_without_valid_source_is_refused(monkeypatch, text):
     from src.models import Chunk, SearchResult
     chunk = Chunk("c1", "d1", "Sinh học", "textbook", 1, "", "Tế bào là đơn vị cấu trúc.")
@@ -455,3 +455,75 @@ def test_sqlite_enables_wal_mode(tmp_path):
     with db._connect() as connection:
         mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
     assert str(mode).lower() == "wal"
+
+
+def test_followup_preserves_original_query_and_counts_rewrite_tokens(monkeypatch):
+    from src.models import Chunk, SearchResult
+
+    chunk1 = Chunk("c1", "d1", "Sinh học", "slide", 1, "Quang hợp", "Quang hợp gồm pha sáng và pha tối.")
+    chunk2 = Chunk("c2", "d1", "Sinh học", "slide", 2, "Quang hợp", "Pha sáng tạo ATP và NADPH.")
+    searched = []
+    monkeypatch.setattr(
+        rag,
+        "retrieve",
+        lambda query, _index, _config: searched.append(query) or [
+            SearchResult(chunk1, 0.9, 1, "rrf"),
+            SearchResult(chunk2, 0.8, 2, "rrf"),
+        ],
+    )
+    prompts = []
+
+    def invoke(messages, **kwargs):
+        run_name = (kwargs.get("config") or {}).get("run_name")
+        if run_name == "rewrite_followup":
+            return SimpleNamespace(
+                text="Quá trình quang hợp gồm những pha nào",
+                usage_metadata={"input_tokens": 12, "output_tokens": 7},
+            )
+        prompts.append(messages[1]["content"])
+        return SimpleNamespace(
+            text="| Pha | Mô tả |\n|---|---|\n| Sáng | Tạo ATP [1; 2] |",
+            usage_metadata={"input_tokens": 40, "output_tokens": 15},
+        )
+
+    client = SimpleNamespace(invoke=invoke)
+    answer = rag.answer_question(
+        "Tóm tắt ý đó thành bảng",
+        SimpleNamespace(expand_chunk=lambda c, _n: c),
+        RagConfig(use_reranker=False),
+        client,
+        "test-model",
+        history=[{"query": "Quang hợp là gì?", "answer": "Quang hợp là quá trình tổng hợp chất hữu cơ."}],
+    )
+    assert searched == ["Quá trình quang hợp gồm những pha nào"]
+    assert "Tóm tắt ý đó thành bảng" in prompts[0]
+    assert "Quá trình quang hợp gồm những pha nào" in prompts[0]
+    assert answer.prompt_tokens == 52
+    assert answer.completion_tokens == 22
+    assert not answer.refused
+    assert [c["number"] for c in answer.citations] == [1, 2]
+
+
+def test_grouped_citations_in_answer_question_mixed_and_invalid(monkeypatch):
+    from src.models import Chunk, SearchResult
+
+    r1 = SearchResult(Chunk("c1", "d1", "Sinh học", "slide", 1, "", "Ý một."), 0.9, 1, "rrf")
+    r2 = SearchResult(Chunk("c2", "d1", "Sinh học", "slide", 2, "", "Ý hai."), 0.8, 2, "rrf")
+    monkeypatch.setattr(rag, "retrieve", lambda *_args: [r1, r2])
+    index = SimpleNamespace(expand_chunk=lambda c, _n: c)
+
+    mixed = rag.answer_question(
+        "Hỏi", index, RagConfig(use_reranker=False),
+        SimpleNamespace(invoke=lambda *_a, **_kw: SimpleNamespace(text="Kết quả [1, 99].", usage_metadata={})),
+        "test",
+    )
+    assert not mixed.refused and mixed.text == "Kết quả [1]."
+    assert [c["number"] for c in mixed.citations] == [1]
+
+    semi = rag.answer_question(
+        "Hỏi", index, RagConfig(use_reranker=False),
+        SimpleNamespace(invoke=lambda *_a, **_kw: SimpleNamespace(text="Kết quả [1; 2].", usage_metadata={})),
+        "test",
+    )
+    assert not semi.refused and semi.text == "Kết quả [1, 2]."
+    assert [c["number"] for c in semi.citations] == [1, 2]

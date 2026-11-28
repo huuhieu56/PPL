@@ -203,12 +203,12 @@ class RetrievalIndex:
             hierarchy=hierarchy,
         )
 
-    def expand_chunk(self, chunk: Chunk, max_words: int = 900) -> Chunk:
+    def expand_chunk_with_coverage(self, chunk: Chunk, max_words: int = 900) -> tuple[Chunk, frozenset[str]]:
         if max_words <= 0:
             raise ValueError("max_words must be positive")
         parent = (self.hierarchy or {}).get(chunk.parent_id)
         if parent is None:
-            return chunk
+            return chunk, frozenset()
         siblings = [self.chunks[child_id] for child_id in parent["children"] if child_id in self.chunks]
         position = next(index for index, sibling in enumerate(siblings) if sibling.chunk_id == chunk.chunk_id)
         start, end = chunk.word_start, chunk.word_end
@@ -232,7 +232,11 @@ class RetrievalIndex:
                 left -= 1
             else:
                 right += 1
-        body = " ".join(parent["text"].split()[start:end])
+        parent_words = parent["text"].split()
+        body = " ".join(parent_words[start:end])
+        covered: set[str] = set()
+        if parent["kind"] == "page" and start == 0 and end >= len(parent_words):
+            covered.add(parent["node_id"])
         page_start = min(item.page for item in selected)
         page_end = max(item.page_end or item.page for item in selected)
         section = (self.hierarchy or {}).get(parent["parent_id"])
@@ -253,10 +257,14 @@ class RetrievalIndex:
                 else:
                     parts.append(page["text"])
                     page_end = max(page_end, int(page["title"].split()[-1]))
+                covered.add(page["node_id"])
                 used += len(page["text"].split())
             body = " ".join(parts)
         text = f"{chunk.section}\n{body}" if chunk.section else body
-        return replace(chunk, text=text, page=page_start, page_end=page_end, word_start=start, word_end=end)
+        return replace(chunk, text=text, page=page_start, page_end=page_end, word_start=start, word_end=end), frozenset(covered)
+
+    def expand_chunk(self, chunk: Chunk, max_words: int = 900) -> Chunk:
+        return self.expand_chunk_with_coverage(chunk, max_words)[0]
 
     def sparse_scores(self, query: str, limit: int) -> dict[str, float]:
         identifiers = list(self.chunks)

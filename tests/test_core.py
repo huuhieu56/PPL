@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 
 from pptx import Presentation
@@ -553,3 +554,70 @@ def test_adaptive_alpha_matches_bm25_idf_for_punctuated_vietnamese_query():
     alpha, signals = adaptive_alpha("Mã môn AI101?", alpha0=0.5, beta=0.3, idf=idf)
     assert signals["max_idf"] > 0.0
     assert alpha > 0.5
+
+
+def test_rag_deduplicates_adjacent_pages_already_covered_by_expansion(monkeypatch):
+    chunks, nodes = build_hierarchy(
+        [PageText(1, "Chương 1", "Nội dung trang một."), PageText(2, "Chương 1", "Nội dung trang hai."), PageText(3, "Chương 2", "Nội dung chương hai.")],
+        doc_id="d1", course="M", source_type="slide", chunk_tokens=50, overlap_tokens=0,
+    )
+    monkeypatch.setattr("src.index.embed_documents", lambda texts, _m: [[1.0, 0.0] for _ in texts])
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
+    from qdrant_client import QdrantClient
+    import tempfile
+    from src.index import RetrievalIndex
+
+    with tempfile.TemporaryDirectory() as tmp:
+        index = RetrievalIndex.build(chunks, Path(tmp) / "idx", "whitespace", "api-model", qdrant_client=QdrantClient(":memory:"), hierarchy_nodes=nodes)
+        monkeypatch.setattr("src.rag.retrieve", lambda *_args: [SearchResult(c, 1.0 - i * 0.1, i + 1, "dense") for i, c in enumerate(chunks)])
+        captured = []
+        client = SimpleNamespace(invoke=lambda msgs, **_kw: captured.append(msgs[1]["content"]) or SimpleNamespace(text="Trả lời [1] [2].", usage_metadata={"input_tokens": 5, "output_tokens": 3}))
+        answer = answer_question("Hỏi", index, RagConfig(context_k=2, context_parent_words=200, use_reranker=False), client, "test")
+        assert [c["chunk_id"] for c in answer.citations] == [chunks[0].chunk_id, chunks[2].chunk_id]
+        assert captured[0].count("Nội dung trang hai.") == 1
+
+
+def test_rag_keeps_non_overlapping_docx_chunks_in_same_section(monkeypatch):
+    from qdrant_client import QdrantClient
+    import tempfile
+    from src.index import RetrievalIndex
+
+    chunks, nodes = build_hierarchy(
+        [
+            PageText(1, "Mục 1", "a1 a2 a3 a4 a5 a6 a7 a8"),
+            PageText(2, "Mục 1", "b1 b2 b3 b4 b5 b6 b7 b8"),
+            PageText(3, "Mục 1", "c1 c2 c3 c4 c5 c6 c7 c8"),
+        ],
+        doc_id="d1", course="M", source_type="docx", file_type="docx", chunk_tokens=8, overlap_tokens=0,
+    )
+    assert len(chunks) == 3
+    assert len({c.parent_id for c in chunks}) == 1
+    monkeypatch.setattr("src.index.embed_documents", lambda texts, _m: [[1.0, 0.0] for _ in texts])
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
+    with tempfile.TemporaryDirectory() as tmp:
+        index = RetrievalIndex.build(chunks, Path(tmp) / "idx", "whitespace", "api-model", qdrant_client=QdrantClient(":memory:"), hierarchy_nodes=nodes)
+        monkeypatch.setattr("src.rag.retrieve", lambda *_args: [
+            SearchResult(chunks[0], 0.9, 1, "dense"),
+            SearchResult(chunks[2], 0.8, 2, "dense"),
+        ])
+        client = SimpleNamespace(invoke=lambda msgs, **_kw: SimpleNamespace(text="Trả lời [1] [2].", usage_metadata={"input_tokens": 4, "output_tokens": 2}))
+        answer = answer_question("Hỏi", index, RagConfig(context_k=2, context_parent_words=10, use_reranker=False), client, "test")
+        assert [c["chunk_id"] for c in answer.citations] == [chunks[0].chunk_id, chunks[2].chunk_id]
+
+
+def test_grouped_citations_keep_valid_numbers_and_strip_invalid():
+    from src.rag import _valid_citations
+
+    r1 = SearchResult(Chunk("c1", "d1", "M", "slide", 1, "", "A"), 0.9, 1, "rrf")
+    r2 = SearchResult(Chunk("c2", "d1", "M", "slide", 2, "", "B"), 0.8, 2, "rrf")
+    cleaned, cited = _valid_citations("Ý một [1, 2], ý hai [1; 99], ý ba [99, 100].", [r1, r2])
+    assert "[1, 2]" in cleaned and "[1]" in cleaned and "99" not in cleaned and "100" not in cleaned
+    assert [c["number"] for c in cited] == [1, 2]
+
+    cleaned_semi, cited_semi = _valid_citations("So sánh [1; 2].", [r1, r2])
+    assert cleaned_semi == "So sánh [1, 2]."
+    assert [c["number"] for c in cited_semi] == [1, 2]
+
+    cleaned_bad, cited_bad = _valid_citations("Ngoài tài liệu [99, 100].", [r1, r2])
+    assert cleaned_bad == "Ngoài tài liệu."
+    assert cited_bad == []
