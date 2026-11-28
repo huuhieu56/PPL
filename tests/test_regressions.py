@@ -275,3 +275,183 @@ def test_adaptive_alpha_matches_hyphenated_code_and_nfd_vietnamese_idf():
     alpha, signals = adaptive_alpha(nfd_query, alpha0=0.5, beta=0.3, idf=idf)
     assert signals["max_idf"] == 1.0
     assert alpha > 0.5
+
+
+def test_index_corpus_reuses_vectors_and_cleans_old_version_and_does_not_reuse_on_model_change(tmp_path, monkeypatch):
+    from qdrant_client import QdrantClient
+
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setenv("EMBEDDING_BASE_URL", "https://embeddings.example/v1")
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    client = QdrantClient(":memory:")
+    monkeypatch.setattr("src.index.make_qdrant_client", lambda: client)
+
+    embedded_batches = []
+    monkeypatch.setattr(
+        "src.index.embed_documents",
+        lambda texts, _model: embedded_batches.append(list(texts)) or [[1.0, 0.0] for _ in texts],
+    )
+
+    settings = load_settings(tmp_path)
+    db = Database(settings.db_path)
+    db.initialize()
+
+    doc1 = tmp_path / "doc1.pdf"
+    pdf1 = pymupdf.open()
+    pdf1.new_page().insert_text((50, 50), "Noi dung bai hoc mot ve toan hoc co ban.")
+    pdf1.save(doc1)
+    pdf1.close()
+
+    doc2 = tmp_path / "doc2.pdf"
+    pdf2 = pymupdf.open()
+    pdf2.new_page().insert_text((50, 50), "Noi dung bai hoc hai ve vat ly dai cuong.")
+    pdf2.save(doc2)
+    pdf2.close()
+
+    chunking = {"chunk_tokens": 100, "overlap_tokens": 0}
+    retrieval = {"tokenizer": "whitespace", "embedding_model": "model-a"}
+
+    # Build v1 with doc1 only
+    v1 = index_corpus(
+        [doc1],
+        {str(doc1): {"course": "Toán", "source_type": "textbook"}},
+        settings, db, chunking, retrieval,
+    )
+    assert len(embedded_batches) == 1
+    assert len(embedded_batches[0]) == v1.chunk_count
+
+    # Build v2 adding doc2: should reuse doc1 vectors and only embed doc2 chunks,
+    # and clean up v1 collection, disk dirs, and DB row.
+    v2 = index_corpus(
+        [doc1, doc2],
+        {
+            str(doc1): {"course": "Toán", "source_type": "textbook"},
+            str(doc2): {"course": "Vật lý", "source_type": "textbook"},
+        },
+        settings, db, chunking, retrieval,
+    )
+    assert len(embedded_batches) == 2
+    assert len(embedded_batches[1]) == v2.chunk_count - v1.chunk_count
+    assert all("vat ly" in text for text in embedded_batches[1])
+    assert not client.collection_exists(f"ppl_{v1.version_id}")
+    assert not (settings.data_dir / "processed" / v1.version_id).exists()
+    assert not (settings.data_dir / "indexes" / v1.version_id).exists()
+    assert db.list_corpus_versions() == [v2.version_id]
+    assert client.count(f"ppl_{v2.version_id}", exact=True).count == v2.chunk_count
+
+    # Change EMBEDDING_MODEL: must NOT reuse vectors from v2, must re-embed all chunks.
+    monkeypatch.setenv("EMBEDDING_MODEL", "model-b")
+    v3 = index_corpus(
+        [doc1, doc2],
+        {
+            str(doc1): {"course": "Toán", "source_type": "textbook"},
+            str(doc2): {"course": "Vật lý", "source_type": "textbook"},
+        },
+        settings, db, chunking, retrieval,
+    )
+    assert v3.version_id != v2.version_id
+    assert len(embedded_batches) == 3
+    assert len(embedded_batches[2]) == v3.chunk_count
+    assert not client.collection_exists(f"ppl_{v2.version_id}")
+    assert not (settings.data_dir / "processed" / v2.version_id).exists()
+    assert not (settings.data_dir / "indexes" / v2.version_id).exists()
+    assert db.list_corpus_versions() == [v3.version_id]
+
+
+def test_index_corpus_atomic_rollback_with_reuse_collection(tmp_path, monkeypatch):
+    from qdrant_client import QdrantClient
+
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setenv("EMBEDDING_BASE_URL", "https://embeddings.example/v1")
+    monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
+    client = QdrantClient(":memory:")
+    monkeypatch.setattr("src.index.make_qdrant_client", lambda: client)
+    monkeypatch.setattr(
+        "src.index.embed_documents",
+        lambda texts, _model: [[1.0, 0.0] for _ in texts],
+    )
+
+    settings = load_settings(tmp_path)
+    db = Database(settings.db_path)
+    db.initialize()
+
+    doc1 = tmp_path / "doc1.pdf"
+    pdf1 = pymupdf.open()
+    pdf1.new_page().insert_text((50, 50), "Noi dung bai hoc mot.")
+    pdf1.save(doc1)
+    pdf1.close()
+
+    doc2 = tmp_path / "doc2.pdf"
+    pdf2 = pymupdf.open()
+    pdf2.new_page().insert_text((50, 50), "Noi dung bai hoc hai.")
+    pdf2.save(doc2)
+    pdf2.close()
+
+    chunking = {"chunk_tokens": 100, "overlap_tokens": 0}
+    retrieval = {"tokenizer": "whitespace", "embedding_model": "model-a"}
+
+    v1 = index_corpus(
+        [doc1],
+        {str(doc1): {"course": "Toán", "source_type": "textbook"}},
+        settings, db, chunking, retrieval,
+    )
+    meta_map = {
+        str(doc1): {"course": "Toán", "source_type": "textbook"},
+        str(doc2): {"course": "Vật lý", "source_type": "textbook"},
+    }
+
+    # Case 1: embed_documents fails mid-build while reuse_collection is set
+    retrieve_calls = []
+    original_retrieve = client.retrieve
+
+    def spy_retrieve(collection_name, *args, **kwargs):
+        retrieve_calls.append(collection_name)
+        return original_retrieve(collection_name, *args, **kwargs)
+
+    monkeypatch.setattr(client, "retrieve", spy_retrieve)
+    monkeypatch.setattr(
+        "src.index.embed_documents",
+        lambda _texts, _model: (_ for _ in ()).throw(RuntimeError("embed API down")),
+    )
+    with pytest.raises(RuntimeError, match="embed API down"):
+        index_corpus([doc1, doc2], meta_map, settings, db, chunking, retrieval)
+
+    assert retrieve_calls == [f"ppl_{v1.version_id}"]
+    assert db.get_active_corpus()["version_id"] == v1.version_id
+    assert db.list_corpus_versions() == [v1.version_id]
+    assert client.collection_exists(f"ppl_{v1.version_id}")
+    assert client.count(f"ppl_{v1.version_id}", exact=True).count == v1.chunk_count
+    assert (settings.data_dir / "processed" / v1.version_id).is_dir()
+    assert (settings.data_dir / "indexes" / v1.version_id).is_dir()
+    assert [c.name for c in client.get_collections().collections] == [f"ppl_{v1.version_id}"]
+
+    # Case 2: upsert fails mid-build while reuse_collection is set
+    monkeypatch.setattr(
+        "src.index.embed_documents",
+        lambda texts, _model: [[1.0, 0.0] for _ in texts],
+    )
+    monkeypatch.setattr(
+        client,
+        "upsert",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("upsert failed")),
+    )
+    with pytest.raises(RuntimeError, match="upsert failed"):
+        index_corpus([doc1, doc2], meta_map, settings, db, chunking, retrieval)
+
+    assert retrieve_calls == [f"ppl_{v1.version_id}", f"ppl_{v1.version_id}"]
+
+    assert db.get_active_corpus()["version_id"] == v1.version_id
+    assert db.list_corpus_versions() == [v1.version_id]
+    assert client.collection_exists(f"ppl_{v1.version_id}")
+    assert client.count(f"ppl_{v1.version_id}", exact=True).count == v1.chunk_count
+    assert (settings.data_dir / "processed" / v1.version_id).is_dir()
+    assert (settings.data_dir / "indexes" / v1.version_id).is_dir()
+    assert [c.name for c in client.get_collections().collections] == [f"ppl_{v1.version_id}"]
+
+
+def test_sqlite_enables_wal_mode(tmp_path):
+    db = Database(tmp_path / "wal.db")
+    db.initialize()
+    with db._connect() as connection:
+        mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+    assert str(mode).lower() == "wal"

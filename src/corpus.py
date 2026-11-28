@@ -129,9 +129,17 @@ def index_corpus(
                 raise
             shutil.rmtree(index_dir)
     if not index_dir.exists():
+        reuse_collection = None
+        if active and active.get("version_id"):
+            prev_meta_path = settings.data_dir / "indexes" / active["version_id"] / "index_meta.json"
+            if prev_meta_path.is_file():
+                prev_meta = json.loads(prev_meta_path.read_text(encoding="utf-8"))
+                if prev_meta.get("embedding_config") == identity["embedding"]:
+                    reuse_collection = prev_meta.get("collection")
         RetrievalIndex.build(
             chunks, index_dir, retrieval["tokenizer"], embedding_model,
             hierarchy_nodes=nodes,
+            reuse_collection=reuse_collection,
         )
     manifest = json.loads((corpus.chunks_path.parent / "manifest.json").read_text(encoding="utf-8"))
     paths_by_hash = {hashlib.sha256(path.read_bytes()).hexdigest(): str(path) for path in files}
@@ -144,6 +152,20 @@ def index_corpus(
         "chunk_count": len(chunks),
         "node_count": len(nodes),
     })
+    old_versions = [version for version in database.list_corpus_versions() if version != corpus.version_id]
+    if old_versions:
+        client = index_module.make_qdrant_client()
+        for version in old_versions:
+            if not re.fullmatch(r"[0-9a-f]{16}", version):
+                raise ValueError(f"Unsafe corpus version ID: {version}")
+            collection = f"ppl_{version}"
+            if client.collection_exists(collection):
+                client.delete_collection(collection)
+            for folder in ("indexes", "processed"):
+                directory = settings.data_dir / folder / version
+                if directory.exists():
+                    shutil.rmtree(directory)
+        database.prune_corpus_versions(corpus.version_id)
     return corpus
 
 

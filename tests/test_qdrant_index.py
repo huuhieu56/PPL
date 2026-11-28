@@ -193,3 +193,42 @@ def test_failed_upsert_removes_partial_index_and_collection(tmp_path, monkeypatc
         RetrievalIndex.build([Chunk("c1", "d1", "M", "slide", 1, "", "nội dung")], target, "whitespace", "test", qdrant_client=client)
     assert not target.exists()
     assert not client.collection_exists("ppl_partial")
+
+
+def test_build_reuses_vectors_from_previous_collection_and_creates_payload_index(tmp_path, monkeypatch):
+    from qdrant_client import models
+
+    embedded_batches = []
+    monkeypatch.setattr(
+        "src.index.embed_documents",
+        lambda texts, _model: embedded_batches.append(list(texts)) or [[1.0, 0.0] for _ in texts],
+    )
+    c1 = Chunk("c1", "d1", "Toán", "slide", 1, "", "toán học")
+    c2 = Chunk("c2", "d2", "Văn", "slide", 1, "", "văn học")
+    client = QdrantClient(":memory:")
+    payload_index_calls = []
+    original_create_payload_index = client.create_payload_index
+
+    def spy_create_payload_index(collection_name, field_name, field_schema=None, **kwargs):
+        payload_index_calls.append((collection_name, field_name, field_schema))
+        return original_create_payload_index(collection_name, field_name, field_schema=field_schema, **kwargs)
+
+    monkeypatch.setattr(client, "create_payload_index", spy_create_payload_index)
+    v1 = RetrievalIndex.build([c1], tmp_path / "v1", "whitespace", "api-model", qdrant_client=client)
+    v2 = RetrievalIndex.build(
+        [c1, c2], tmp_path / "v2", "whitespace", "api-model",
+        qdrant_client=client, reuse_collection=v1.collection,
+    )
+    assert embedded_batches == [["toán học"], ["văn học"]]
+    assert client.count(v2.collection, exact=True).count == 2
+    assert (v1.collection, "doc_id", models.PayloadSchemaType.KEYWORD) in payload_index_calls
+    assert (v2.collection, "doc_id", models.PayloadSchemaType.KEYWORD) in payload_index_calls
+
+
+def test_scoped_caches_bm25_instance_for_same_doc_ids(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.index.embed_documents", lambda texts, _model: [[1.0, 0.0] for _ in texts])
+    chunks = [Chunk("c1", "d1", "M", "slide", 1, "", "alpha"), Chunk("c2", "d2", "M", "slide", 1, "", "beta")]
+    index = RetrievalIndex.build(chunks, tmp_path / "v1", "whitespace", "api-model", qdrant_client=QdrantClient(":memory:"))
+    first = index.scoped(("d1",))
+    second = index.scoped(("d1",))
+    assert first.bm25 is second.bm25

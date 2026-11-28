@@ -4,7 +4,7 @@ import re
 import shutil
 import tempfile
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from qdrant_client import QdrantClient, models
@@ -33,6 +33,7 @@ class RetrievalIndex:
     embedding_revision: str | None = None
     hierarchy: dict[str, dict] | None = None
     doc_ids: tuple[str, ...] = ()
+    _scoped_cache: dict[tuple[str, ...], BM25L] = field(default_factory=dict, repr=False, compare=False)
 
     def scoped(self, doc_ids: tuple[str, ...]) -> "RetrievalIndex":
         if not doc_ids:
@@ -40,9 +41,17 @@ class RetrievalIndex:
         selected = set(doc_ids)
         if not selected <= {chunk.doc_id for chunk in self.chunks.values()}:
             raise ValueError("Selected documents are not in this index")
-        chunks = {key: chunk for key, chunk in self.chunks.items() if chunk.doc_id in selected}
-        return replace(self, chunks=chunks, doc_ids=tuple(sorted(selected)),
-                       bm25=BM25L([tokenize_vi(chunk.text, self.tokenizer_mode) for chunk in chunks.values()]))
+        key = tuple(sorted(selected))
+        chunks = {chunk_id: chunk for chunk_id, chunk in self.chunks.items() if chunk.doc_id in selected}
+        if key in self._scoped_cache:
+            bm25 = self._scoped_cache.pop(key)
+            self._scoped_cache[key] = bm25
+        else:
+            bm25 = BM25L([tokenize_vi(chunk.text, self.tokenizer_mode) for chunk in chunks.values()])
+            if len(self._scoped_cache) >= 8:
+                self._scoped_cache.pop(next(iter(self._scoped_cache)))
+            self._scoped_cache[key] = bm25
+        return replace(self, chunks=chunks, doc_ids=key, bm25=bm25)
 
     @classmethod
     def build(
@@ -53,6 +62,7 @@ class RetrievalIndex:
         embedding_model: str,
         qdrant_client: QdrantClient | None = None,
         hierarchy_nodes: list[dict] | None = None,
+        reuse_collection: str | None = None,
     ) -> "RetrievalIndex":
         if hierarchy_nodes is None and any(chunk.parent_id for chunk in chunks):
             raise ValueError("Parented chunks require hierarchy nodes")
@@ -68,20 +78,50 @@ class RetrievalIndex:
         collection = "ppl_" + re.sub(r"[^A-Za-z0-9_]", "_", target.name)
         if client.collection_exists(collection):
             raise FileExistsError(f"Qdrant collection already exists: {collection}")
-        vectors = embed_documents([chunk.text for chunk in chunks], embedding_model)
-        if len(vectors) != len(chunks):
-            raise ValueError("Embedding API returned an unexpected number of vectors")
+        point_ids = [str(uuid.uuid5(uuid.NAMESPACE_URL, chunk.chunk_id)) for chunk in chunks]
+        reused_vectors: dict[str, list[float]] = {}
+        if reuse_collection and client.collection_exists(reuse_collection):
+            for start in range(0, len(point_ids), 128):
+                batch_ids = point_ids[start : start + 128]
+                records = client.retrieve(
+                    reuse_collection,
+                    ids=batch_ids,
+                    with_vectors=True,
+                    with_payload=False,
+                )
+                for record in records:
+                    if record.vector is not None:
+                        reused_vectors[str(record.id)] = (
+                            record.vector.tolist() if hasattr(record.vector, "tolist") else list(record.vector)
+                        )
+        missing_indices = [idx for idx, pid in enumerate(point_ids) if pid not in reused_vectors]
+        if missing_indices:
+            new_vectors = embed_documents([chunks[idx].text for idx in missing_indices], embedding_model)
+            if len(new_vectors) != len(missing_indices):
+                raise ValueError("Embedding API returned an unexpected number of vectors")
+            for idx, vector in zip(missing_indices, new_vectors):
+                reused_vectors[point_ids[idx]] = vector.tolist() if hasattr(vector, "tolist") else list(vector)
+        vectors = [reused_vectors[pid] for pid in point_ids]
         staging = Path(tempfile.mkdtemp(prefix=f".{target.name}-", dir=target.parent))
         created = False
         try:
             client.create_collection(collection, vectors_config=models.VectorParams(size=len(vectors[0]), distance=models.Distance.COSINE))
             created = True
+            client.create_payload_index(
+                collection,
+                field_name="doc_id",
+                field_schema=models.PayloadSchemaType.KEYWORD,
+            )
             for start in range(0, len(chunks), 32):
                 points = []
-                for chunk, vector in zip(chunks[start : start + 32], vectors[start : start + 32]):
+                for chunk, pid, vector in zip(
+                    chunks[start : start + 32],
+                    point_ids[start : start + 32],
+                    vectors[start : start + 32],
+                ):
                     points.append(models.PointStruct(
-                        id=str(uuid.uuid5(uuid.NAMESPACE_URL, chunk.chunk_id)),
-                        vector=vector.tolist() if hasattr(vector, "tolist") else list(vector),
+                        id=pid,
+                        vector=vector,
                         payload={"chunk_id": chunk.chunk_id, "doc_id": chunk.doc_id},
                     ))
                 client.upsert(

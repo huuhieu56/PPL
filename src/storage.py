@@ -12,7 +12,10 @@ class Database:
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.path)
+        connection = sqlite3.connect(self.path, timeout=10.0)
+        if str(self.path) != ":memory:":
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA busy_timeout=5000")
         connection.row_factory = sqlite3.Row
         return connection
 
@@ -187,6 +190,10 @@ class Database:
         with self._connect() as connection:
             rows = connection.execute("SELECT version_id FROM corpus_versions").fetchall()
         return [row["version_id"] for row in rows]
+
+    def prune_corpus_versions(self, keep_version: str) -> None:
+        with self._connect() as connection:
+            connection.execute("DELETE FROM corpus_versions WHERE version_id != ?", (keep_version,))
 
     def finish_document_removal(self, doc_id: str, keep_version: str | None) -> None:
         with self._connect() as connection:
