@@ -10,7 +10,7 @@ from pathlib import Path
 from qdrant_client import QdrantClient, models
 from rank_bm25 import BM25L
 
-from src.embeddings import DEFAULT_BGE_M3_REVISION, embed_documents, embed_query, embedding_config
+from src.embeddings import embed_documents, embed_query, embedding_config
 from src.chunking import tokenize_vi, validate_hierarchy
 from src.models import Chunk
 
@@ -64,12 +64,11 @@ class RetrievalIndex:
         target.parent.mkdir(parents=True, exist_ok=True)
         hierarchy = validate_hierarchy(chunks, hierarchy_nodes) if hierarchy_nodes is not None else None
         tokens = [tokenize_vi(chunk.text, tokenizer_mode) for chunk in chunks]
-        revision = DEFAULT_BGE_M3_REVISION if embedding_model == "BAAI/bge-m3" else None
         client = qdrant_client or make_qdrant_client()
         collection = "ppl_" + re.sub(r"[^A-Za-z0-9_]", "_", target.name)
         if client.collection_exists(collection):
             raise FileExistsError(f"Qdrant collection already exists: {collection}")
-        vectors = embed_documents([chunk.text for chunk in chunks], embedding_model, revision)
+        vectors = embed_documents([chunk.text for chunk in chunks], embedding_model)
         if len(vectors) != len(chunks):
             raise ValueError("Embedding API returned an unexpected number of vectors")
         staging = Path(tempfile.mkdtemp(prefix=f".{target.name}-", dir=target.parent))
@@ -103,7 +102,7 @@ class RetrievalIndex:
                 json.dumps({
                     "tokenizer_mode": tokenizer_mode,
                     "embedding_model": embedding_model,
-                    "embedding_revision": revision,
+                    "embedding_revision": None,
                     "embedding_config": embedding_config(embedding_model),
                     "chunk_count": len(chunks),
                     "collection": collection,
@@ -125,7 +124,7 @@ class RetrievalIndex:
             client,
             collection,
             embedding_model,
-            revision,
+            None,
             hierarchy,
         )
 
@@ -160,7 +159,7 @@ class RetrievalIndex:
             client,
             meta["collection"],
             meta["embedding_model"],
-            meta["embedding_revision"],
+            meta.get("embedding_revision"),
             hierarchy=hierarchy,
         )
 
@@ -226,7 +225,7 @@ class RetrievalIndex:
         return {identifiers[index]: float(values[index]) for index in order if values[index] > 0}
 
     def dense_scores(self, query: str, limit: int) -> dict[str, float]:
-        vector = embed_query(query, self.embedding_model, self.embedding_revision)
+        vector = embed_query(query, self.embedding_model)
         points = self.qdrant.query_points(
             collection_name=self.collection,
             query=vector.tolist() if hasattr(vector, "tolist") else list(vector),

@@ -92,6 +92,9 @@ def test_reranker_api_orders_candidates_and_rejects_invalid_indices(monkeypatch)
     import io
     import pytest
 
+    monkeypatch.delenv("RERANK_API_KEY", raising=False)
+    monkeypatch.delenv("RERANK_BASE_URL", raising=False)
+    monkeypatch.delenv("RERANK_MODEL", raising=False)
     monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
     candidates = [SearchResult(Chunk(key, "d", "M", "slide", 1, "", key), 1.0, rank, "rrf") for rank, key in enumerate(("a", "b"), 1)]
     items = [{"index": 1, "relevance_score": 0.9}, {"index": 0, "relevance_score": 0.1}]
@@ -113,6 +116,68 @@ def test_reranker_api_orders_candidates_and_rejects_invalid_indices(monkeypatch)
     monkeypatch.delenv("EMBEDDING_API_KEY")
     with pytest.raises(ValueError, match="EMBEDDING_API_KEY"):
         rerank("question", candidates)
+
+
+def test_rerank_uses_dedicated_env_and_retries_transient_error(monkeypatch):
+    import io
+    from urllib.error import URLError
+
+    monkeypatch.setenv("RERANK_API_KEY", "rerank-secret")
+    monkeypatch.setenv("RERANK_BASE_URL", "https://rerank.example/v1/rerank")
+    monkeypatch.setenv("RERANK_MODEL", "custom/rerank-model")
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    monkeypatch.setattr("src.reranking.time.sleep", lambda _s: None)
+    candidates = [SearchResult(Chunk("a", "d", "M", "slide", 1, "", "alpha"), 1.0, 1, "rrf")]
+    attempts = []
+
+    def respond(request, timeout):
+        attempts.append((request.full_url, request.get_header("Authorization"), json.loads(request.data)["model"]))
+        if len(attempts) == 1:
+            raise URLError("temporary network glitch")
+        return io.BytesIO(json.dumps({"results": [{"index": 0, "relevance_score": 0.85}]}).encode())
+
+    monkeypatch.setattr("src.reranking.urlopen", respond)
+    ranked, _ = rerank("alpha", candidates)
+    assert len(attempts) == 2
+    assert attempts[0] == ("https://rerank.example/v1/rerank", "Bearer rerank-secret", "custom/rerank-model")
+    assert ranked[0].score == 0.85
+
+
+def test_rerank_retries_transient_http_errors_with_backoff_and_fails_fast_on_400(monkeypatch):
+    import io
+    from urllib.error import HTTPError
+    import pytest
+
+    monkeypatch.setenv("RERANK_API_KEY", "rerank-secret")
+    sleeps = []
+    monkeypatch.setattr("src.reranking.time.sleep", sleeps.append)
+    candidates = [SearchResult(Chunk("a", "d", "M", "slide", 1, "", "alpha"), 1.0, 1, "rrf")]
+    attempts = 0
+
+    def respond_retry(request, timeout):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise HTTPError(request.full_url, 429, "Too Many Requests", {}, None)
+        return io.BytesIO(json.dumps({"results": [{"index": 0, "relevance_score": 0.9}]}).encode())
+
+    monkeypatch.setattr("src.reranking.urlopen", respond_retry)
+    ranked, _ = rerank("alpha", candidates)
+    assert attempts == 3
+    assert sleeps == [0.5, 1.0]
+    assert ranked[0].score == 0.9
+
+    bad_attempts = 0
+
+    def respond_bad_request(request, timeout):
+        nonlocal bad_attempts
+        bad_attempts += 1
+        raise HTTPError(request.full_url, 400, "Bad Request", {}, None)
+
+    monkeypatch.setattr("src.reranking.urlopen", respond_bad_request)
+    with pytest.raises(HTTPError):
+        rerank("alpha", candidates)
+    assert bad_attempts == 1
 
 
 def test_ingestion_preserves_source_and_reading_order(tmp_path):

@@ -1,3 +1,7 @@
+chunking:
+  chunk_words: 450
+  overlap_words: 75
+
 retrieval:
   method: rrf
   tokenizer: whitespace

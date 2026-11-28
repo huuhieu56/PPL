@@ -87,6 +87,7 @@ def test_repeated_slide_title_keeps_separate_source_blocks():
 
 
 def test_failed_index_does_not_publish_corpus(tmp_path, monkeypatch):
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
     path = tmp_path / "lesson.pdf"
     document = pymupdf.open()
     page = document.new_page()
@@ -113,6 +114,7 @@ def test_failed_index_does_not_publish_corpus(tmp_path, monkeypatch):
 def test_remove_document_rebuilds_active_corpus_and_deletes_its_data(tmp_path, monkeypatch):
     from qdrant_client import QdrantClient
 
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
     client = QdrantClient(":memory:")
     monkeypatch.setattr("src.index.make_qdrant_client", lambda: client)
     monkeypatch.setattr("src.index.embed_documents", lambda texts, *_args: [[1.0, 0.0] for _ in texts])

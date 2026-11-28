@@ -1,52 +1,72 @@
 import json
-import sys
-import types
-from types import SimpleNamespace
 
 import pytest
 from qdrant_client import QdrantClient
 
 from src.chunking import build_hierarchy
 from src.documents import PageText
-from src.models import Chunk, RagConfig
-from src.embeddings import load_encoder
+from src.embeddings import api_embeddings, embedding_config
 from src.index import RetrievalIndex
+from src.models import Chunk, RagConfig
 from src.retrieval import minmax_scores
 
 
 @pytest.fixture(autouse=True)
-def clear_encoder_cache(monkeypatch):
-    monkeypatch.setenv("EMBEDDING_PROVIDER", "local")
+def configure_api_embeddings(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setenv("EMBEDDING_BASE_URL", "https://embeddings.example/v1")
     monkeypatch.delenv("EMBEDDING_MODEL", raising=False)
-    module = types.ModuleType("sentence_transformers")
-    module.SentenceTransformer = None
-    monkeypatch.setitem(sys.modules, "sentence_transformers", module)
-    load_encoder.cache_clear()
+    api_embeddings.cache_clear()
     yield
-    load_encoder.cache_clear()
+    api_embeddings.cache_clear()
 
 
-def test_encoder_reused_between_chat_and_index_build(monkeypatch):
-    created = []
+def _mock_openai_embeddings(monkeypatch, doc_fn=None, query_fn=None):
+    class APIEmbeddings:
+        def __init__(self, **_kwargs):
+            pass
 
-    class Encoder:
-        def __init__(self, *_args, **_kwargs):
-            created.append(self)
+        def embed_documents(self, texts):
+            if doc_fn is not None:
+                return doc_fn(texts)
+            return [[1.0, 0.0] for _ in texts]
 
-    monkeypatch.setattr("sentence_transformers.SentenceTransformer", Encoder)
-    assert load_encoder("same-model", None) is load_encoder("same-model", None)
-    assert len(created) == 1
+        def embed_query(self, text):
+            if query_fn is not None:
+                return query_fn(text)
+            return [1.0, 0.0]
+
+    monkeypatch.setattr("langchain_openai.OpenAIEmbeddings", APIEmbeddings)
+
+
+def test_embedding_config_requires_api_key_and_model(monkeypatch):
+    monkeypatch.delenv("EMBEDDING_API_KEY", raising=False)
+    monkeypatch.setenv("EMBEDDING_MODEL", "text-embedding-3-small")
+    with pytest.raises(ValueError, match="EMBEDDING_API_KEY"):
+        embedding_config("text-embedding-3-small")
+
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
+    with pytest.raises(ValueError, match="model|EMBEDDING_MODEL"):
+        embedding_config("")
+
+
+def test_embedding_config_strips_trailing_embeddings_suffix(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
+    monkeypatch.setenv("EMBEDDING_BASE_URL", "http://localhost:20128/v1/embeddings/")
+    config = embedding_config("text-embedding-3-small")
+    assert config == {
+        "provider": "api",
+        "model": "text-embedding-3-small",
+        "base_url": "http://localhost:20128/v1",
+    }
 
 
 def test_qdrant_index_persists_searchable_chunks_without_numpy_file(tmp_path, monkeypatch):
-    class Encoder:
-        def __init__(self, model_name, **kwargs):
-            assert model_name == "test-model"
-
-        def encode(self, texts, **kwargs):
-            return [[1.0, 0.0] if text in {"toán học", "định nghĩa"} else [0.0, 1.0] for text in texts]
-
-    monkeypatch.setattr("sentence_transformers.SentenceTransformer", Encoder)
+    _mock_openai_embeddings(
+        monkeypatch,
+        doc_fn=lambda texts: [[1.0, 0.0] if text in {"toán học", "định nghĩa"} else [0.0, 1.0] for text in texts],
+        query_fn=lambda text: [1.0, 0.0] if text in {"toán học", "định nghĩa"} else [0.0, 1.0],
+    )
     chunks = [
         Chunk("c1", "d1", "Toán", "textbook", 1, "", "toán học"),
         Chunk("c2", "d2", "Văn", "slide", 2, "", "văn học"),
@@ -70,6 +90,7 @@ def test_qdrant_index_persists_searchable_chunks_without_numpy_file(tmp_path, mo
         index.scoped(("missing",))
     meta = json.loads((index_dir / "index_meta.json").read_text())
     assert meta["embedding_config"]["model"] == "test-model"
+    assert meta["embedding_config"]["provider"] == "api"
     assert "embedding_revision" in meta
 
 
@@ -88,7 +109,6 @@ def test_api_embeddings_used_for_build_and_query(tmp_path, monkeypatch):
             calls.append(("query", text))
             return [1.0, 0.0]
 
-    monkeypatch.setenv("EMBEDDING_PROVIDER", "api")
     monkeypatch.setenv("EMBEDDING_MODEL", "api-model")
     monkeypatch.setenv("EMBEDDING_API_KEY", "example-secret")
     monkeypatch.setenv("EMBEDDING_BASE_URL", "https://embeddings.example/v1")
@@ -111,35 +131,8 @@ def test_all_zero_scores_do_not_become_positive():
     assert minmax_scores({"a": 0.0, "b": 0.0}) == {"a": 0.0, "b": 0.0}
 
 
-def test_gpu_embedding_uses_single_item_batch_for_small_vram(tmp_path, monkeypatch):
-    class Encoder:
-        device = SimpleNamespace(type="cuda")
-
-        def __init__(self, model_name, **kwargs):
-            self.half_precision = False
-
-        def half(self):
-            self.half_precision = True
-            return self
-
-        def encode(self, texts, **kwargs):
-            assert self.half_precision
-            assert kwargs["batch_size"] == 1
-            return [[1.0, 0.0] for _ in texts]
-
-    monkeypatch.setattr("sentence_transformers.SentenceTransformer", Encoder)
-    RetrievalIndex.build([Chunk("c1", "d1", "M", "slide", 1, "", "nội dung")], tmp_path / "gpu", "whitespace", "test", qdrant_client=QdrantClient(":memory:"))
-
-
 def test_hierarchy_survives_index_reload_and_expands_neighboring_leaf(tmp_path, monkeypatch):
-    class Encoder:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        def encode(self, texts, **_kwargs):
-            return [[1.0, 0.0] for _ in texts]
-
-    monkeypatch.setattr("sentence_transformers.SentenceTransformer", Encoder)
+    _mock_openai_embeddings(monkeypatch)
     chunks, nodes = build_hierarchy(
         [PageText(1, "Bài 1", "một hai ba bốn năm sáu bảy tám"), PageText(2, "Bài 1", "chín mười mười_một mười_hai mười_ba mười_bốn mười_lăm mười_sáu")],
         doc_id="d", course="M", source_type="slide", chunk_tokens=8, overlap_tokens=2,
@@ -159,14 +152,7 @@ def test_hierarchy_survives_index_reload_and_expands_neighboring_leaf(tmp_path, 
 
 
 def test_index_rejects_hierarchy_with_unlinked_leaf(tmp_path, monkeypatch):
-    class Encoder:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        def encode(self, texts, **_kwargs):
-            return [[1.0, 0.0] for _ in texts]
-
-    monkeypatch.setattr("sentence_transformers.SentenceTransformer", Encoder)
+    _mock_openai_embeddings(monkeypatch)
     chunks, nodes = build_hierarchy([PageText(1, "", "Một đoạn nội dung")], doc_id="d", course="M", source_type="textbook", chunk_tokens=20, overlap_tokens=2)
     client = QdrantClient(":memory:")
     index_dir = tmp_path / "broken-tree"
@@ -178,32 +164,8 @@ def test_index_rejects_hierarchy_with_unlinked_leaf(tmp_path, monkeypatch):
         RetrievalIndex.load(index_dir, qdrant_client=client)
 
 
-def test_encoder_uses_cache_first_then_downloads_if_missing(tmp_path, monkeypatch):
-    attempts = []
-
-    class Encoder:
-        def __init__(self, *_args, **kwargs):
-            attempts.append(kwargs.get("local_files_only"))
-            if kwargs.get("local_files_only"):
-                raise OSError("not cached")
-
-        def encode(self, texts, **_kwargs):
-            return [[1.0, 0.0] for _ in texts]
-
-    monkeypatch.setattr("sentence_transformers.SentenceTransformer", Encoder)
-    RetrievalIndex.build([Chunk("c1", "d1", "M", "slide", 1, "", "nội dung")], tmp_path / "fallback", "whitespace", "test", qdrant_client=QdrantClient(":memory:"))
-    assert attempts == [True, False]
-
-
 def test_default_parent_budget_expands_real_size_leaf(tmp_path, monkeypatch):
-    class Encoder:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        def encode(self, texts, **_kwargs):
-            return [[1.0, 0.0] for _ in texts]
-
-    monkeypatch.setattr("sentence_transformers.SentenceTransformer", Encoder)
+    _mock_openai_embeddings(monkeypatch)
     chunks, nodes = build_hierarchy([PageText(1, "Bài 1", " ".join(f"t{i}" for i in range(900)))], doc_id="d", course="M", source_type="slide", chunk_tokens=450, overlap_tokens=75)
     index = RetrievalIndex.build(chunks, tmp_path / "real-size", "whitespace", "test", qdrant_client=QdrantClient(":memory:"), hierarchy_nodes=nodes)
     expanded = index.expand_chunk(chunks[0], RagConfig().context_parent_words)
@@ -212,25 +174,14 @@ def test_default_parent_budget_expands_real_size_leaf(tmp_path, monkeypatch):
 
 
 def test_index_refuses_parented_chunks_without_hierarchy(tmp_path, monkeypatch):
-    class Encoder:
-        def __init__(self, *_args, **_kwargs):
-            pass
-
-        def encode(self, texts, **_kwargs):
-            return [[1.0, 0.0] for _ in texts]
-
-    monkeypatch.setattr("sentence_transformers.SentenceTransformer", Encoder)
+    _mock_openai_embeddings(monkeypatch)
     chunk = Chunk("c1", "d1", "M", "slide", 1, "", "nội dung", 1, "parent", 0, 1)
     with pytest.raises(ValueError, match="hierarchy"):
         RetrievalIndex.build([chunk], tmp_path / "missing-tree", "whitespace", "test", qdrant_client=QdrantClient(":memory:"))
 
 
 def test_failed_upsert_removes_partial_index_and_collection(tmp_path, monkeypatch):
-    class Encoder:
-        def encode(self, texts, **kwargs):
-            return [[1.0, 0.0] for _ in texts]
-
-    monkeypatch.setattr("src.embeddings.load_encoder", lambda *_: Encoder())
+    _mock_openai_embeddings(monkeypatch)
     client = QdrantClient(":memory:")
 
     def fail_upsert(*args, **kwargs):
