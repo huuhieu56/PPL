@@ -13,5 +13,5 @@ retrieval:
   alpha: 0.5
   adaptive_beta: 0.3
   rrf_k: 60
-  refusal_threshold: 0.0
+  refusal_threshold: 0.35
   use_reranker: true
