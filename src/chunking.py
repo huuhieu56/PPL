@@ -10,11 +10,21 @@ def normalize_vi(text: str) -> str:
     return unicodedata.normalize("NFC", text)
 
 
+def strip_accents_vi(text: str) -> str:
+    decomposed = unicodedata.normalize("NFD", normalize_vi(text))
+    stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
+    return stripped.replace("đ", "d").replace("Đ", "D")
+
+
 def tokenize_vi(text: str, mode: str = "whitespace") -> list[str]:
     normalized = normalize_vi(text).lower()
     if mode == "whitespace":
         return re.findall(r"[^\W_]+(?:[-/][^\W_]+)*", normalized, flags=re.UNICODE)
     raise ValueError(f"Unsupported tokenizer mode: {mode}")
+
+
+def tokenize_vi_unaccented(text: str, mode: str = "whitespace") -> list[str]:
+    return tokenize_vi(strip_accents_vi(text), mode)
 
 
 def validate_hierarchy(chunks: list[Chunk], nodes: list[dict]) -> dict[str, dict]:
@@ -154,7 +164,17 @@ def build_hierarchy(
             if not body:
                 continue
             section = node["path"]
-            text = f"{section}\n{body}" if section else body
+            context_parts = [
+                part
+                for part in (
+                    normalize_vi(course).strip(),
+                    normalize_vi(title).strip(),
+                    section,
+                )
+                if part
+            ]
+            context_header = " | ".join(dict.fromkeys(context_parts))
+            text = f"{context_header}\n{body}" if context_header else body
             first_page, last_page = window[0][1], window[-1][1]
             digest = hashlib.sha256(
                 f"{doc_id}|{node_id}|{start}|{text}".encode()

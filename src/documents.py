@@ -72,19 +72,83 @@ def _pdf_slide_title(page) -> str:
     return min(candidates)[1] if candidates else ""
 
 
+def _pdf_portrait_headings(page, body_size: float) -> list[tuple[str, str]]:
+    if page.rect.width >= page.rect.height * 1.2:
+        return []
+    found: list[tuple[str, str]] = []
+    min_y = page.rect.height * 0.06
+    max_y = page.rect.height * 0.92
+    for block in page.get_text("dict")["blocks"]:
+        if "lines" not in block:
+            continue
+        for line in block["lines"]:
+            y = line["bbox"][1]
+            if not (min_y < y < max_y):
+                continue
+            spans = [span for span in line["spans"] if span["text"].strip()]
+            if not spans:
+                continue
+            text = unicodedata.normalize("NFC", "".join(span["text"] for span in spans).strip())
+            if not (4 <= len(text) <= 180):
+                continue
+            marker = _heading_marker(text)
+            if not marker:
+                continue
+            max_size = max(span["size"] for span in spans)
+            is_bold = all(bool(span.get("flags", 0) & 16) for span in spans)
+            if is_bold or max_size >= body_size * 1.08:
+                found.append((marker, text))
+    return found
+
+
 def _extract_pdf(path: Path) -> list[PageText]:
     pages: list[PageText] = []
+    ranks = {"label": 0, "roman": 1, "arabic": 2, "decimal": 3, "alpha": 4}
     with pymupdf.open(path) as document:
         outline = document.get_toc()
         headings: list[str] = []
+        portrait_headings: list[str] = []
+        portrait_markers: list[str] = []
         outline_index = 0
+        body_size = 12.0
+        if not outline:
+            sample_sizes = [
+                span["size"]
+                for sample_page in list(document)[:15]
+                for block in sample_page.get_text("dict")["blocks"]
+                if "lines" in block
+                for line in block["lines"]
+                for span in line["spans"]
+                if span["text"].strip()
+            ]
+            if sample_sizes:
+                body_size = median(sample_sizes)
         for number, page in enumerate(document, start=1):
             while outline_index < len(outline) and outline[outline_index][2] <= number:
                 level, title, _ = outline[outline_index]
                 headings = headings[: level - 1] + [unicodedata.normalize("NFC", title.strip())]
                 outline_index += 1
             text = _native_pdf_text(page)
-            section = " > ".join(headings) if outline else _pdf_slide_title(page)
+            if outline:
+                section = " > ".join(headings)
+            elif page.rect.width >= page.rect.height * 1.2:
+                section = _pdf_slide_title(page)
+            else:
+                for marker, heading_text in _pdf_portrait_headings(page, body_size):
+                    if marker == "label":
+                        level = 1
+                    else:
+                        level = next(
+                            (
+                                idx + 2
+                                for idx in range(len(portrait_markers) - 1, -1, -1)
+                                if ranks[portrait_markers[idx]] < ranks[marker]
+                            ),
+                            1,
+                        )
+                    portrait_headings = portrait_headings[: level - 1] + [heading_text]
+                    portrait_markers = portrait_markers[: level - 1] + [marker]
+                section = " > ".join(portrait_headings)
             warning = ""
             images = page.get_images(full=True) if text and len(text.split()) < 20 else []
             image_area = max((rect.get_area() for image in images for rect in page.get_image_rects(image[0])), default=0)

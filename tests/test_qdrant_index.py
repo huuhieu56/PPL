@@ -232,3 +232,18 @@ def test_scoped_caches_bm25_instance_for_same_doc_ids(tmp_path, monkeypatch):
     first = index.scoped(("d1",))
     second = index.scoped(("d1",))
     assert first.bm25 is second.bm25
+
+
+def test_dual_bm25_matches_unaccented_vietnamese_queries(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.index.embed_documents", lambda texts, _model: [[1.0, 0.0] for _ in texts])
+    chunks = [
+        Chunk("c1", "d1", "Triết học", "textbook", 1, "", "Triết học Mác - Lênin và quy luật phủ định biện chứng."),
+        Chunk("c2", "d2", "Pháp luật", "textbook", 1, "", "Quyền và nghĩa vụ của viên chức nhà nước."),
+    ]
+    index = RetrievalIndex.build(chunks, tmp_path / "dual-bm25", "whitespace", "api-model", qdrant_client=QdrantClient(":memory:"))
+    unaccented_scores = index.sparse_scores("triet hoc mac lenin phu dinh bien chung", 2)
+    accented_scores = index.sparse_scores("triết học mác lênin phủ định biện chứng", 2)
+    assert "c1" in unaccented_scores and unaccented_scores["c1"] > unaccented_scores.get("c2", 0.0)
+    assert accented_scores["c1"] > unaccented_scores["c1"]
+    scoped = index.scoped(("d2",))
+    assert "c2" in scoped.sparse_scores("nghia vu vien chuc nha nuoc", 2)

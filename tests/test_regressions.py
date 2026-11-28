@@ -238,9 +238,10 @@ def test_corpus_v11_uses_chunk_words_and_invalidates_v10_cache(tmp_path):
         config,
     )
     manifest = json.loads((first.chunks_path.parent / "manifest.json").read_text(encoding="utf-8"))
-    assert manifest["chunking"] == "hierarchical-v11"
+    assert manifest["chunking"] == "hierarchical-v12"
     first_chunk_text = json.loads(first.chunks_path.read_text(encoding="utf-8").splitlines()[0])["text"]
     assert "[Đoạn" not in first_chunk_text
+    assert "Sinh học" in first_chunk_text
 
     # Simulate an older hierarchical-v10 directory with legacy prefixed text; v11 must NOT reuse it.
     v10_dir = tmp_path / "v10_prev"

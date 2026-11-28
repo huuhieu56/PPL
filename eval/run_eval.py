@@ -150,6 +150,17 @@ if answerable_records:
         }
         for metric in metrics
     }
+    answered_mask = [not r['answer']['refused'] for r in answerable_records]
+    answered_frame = frame[answered_mask]
+    conditional_metrics_summary = {
+        metric.name: {
+            'mean': None if len(answered_frame) == 0 or answered_frame[metric.name].notna().sum() == 0 else float(answered_frame[metric.name].mean()),
+            'missing': int(answered_frame[metric.name].isna().sum()) if len(answered_frame) else 0,
+        }
+        for metric in metrics
+    }
+else:
+    conditional_metrics_summary = {}
 
 answered_records = [r for r in records if not r['answer']['refused']]
 valid_citation_rate = (
@@ -168,6 +179,13 @@ unanswerable_refusal_rate = (
     sum(1 for r in unanswerable_records if r['answer']['refused']) / len(unanswerable_records)
     if unanswerable_records else 0.0
 )
+unanswerable_by_category = {}
+for cat in sorted({r['sample'].get('category', 'unclassified') for r in unanswerable_records}):
+    cat_records = [r for r in unanswerable_records if r['sample'].get('category', 'unclassified') == cat]
+    unanswerable_by_category[cat] = {
+        'samples': len(cat_records),
+        'refusal_rate': sum(1 for r in cat_records if r['answer']['refused']) / len(cat_records),
+    }
 
 retrieval_latencies = [float(r['answer']['retrieval_ms']) for r in records]
 generation_latencies = [float(r['answer']['generation_ms']) for r in records]
@@ -177,13 +195,16 @@ completion_tokens = [int(r['answer']['completion_tokens']) for r in records]
 summary = {
     'samples': len(records),
     'answerable_samples': len(answerable_records),
+    'answered_answerable_samples': sum(1 for r in answerable_records if not r['answer']['refused']),
     'unanswerable_samples': len(unanswerable_records),
     'metrics': ragas_metrics_summary,
+    'conditional_metrics': conditional_metrics_summary,
     'deterministic': {
         'valid_citation_rate': valid_citation_rate,
         'refusal_accuracy': refusal_accuracy,
         'false_refusal_rate': false_refusal_rate,
         'unanswerable_refusal_rate': unanswerable_refusal_rate,
+        'unanswerable_by_category': unanswerable_by_category,
         'retrieval_ms_p50': _percentile(retrieval_latencies, 50),
         'retrieval_ms_p95': _percentile(retrieval_latencies, 95),
         'generation_ms_p50': _percentile(generation_latencies, 50),

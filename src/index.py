@@ -12,7 +12,7 @@ from qdrant_client import QdrantClient, models
 from rank_bm25 import BM25L
 
 from src.embeddings import embed_documents, embed_query, embedding_config
-from src.chunking import tokenize_vi, validate_hierarchy
+from src.chunking import tokenize_vi, tokenize_vi_unaccented, validate_hierarchy
 from src.models import Chunk
 
 
@@ -34,7 +34,8 @@ class RetrievalIndex:
     embedding_revision: str | None = None
     hierarchy: dict[str, dict] | None = None
     doc_ids: tuple[str, ...] = ()
-    _scoped_cache: dict[tuple[str, ...], BM25L] = field(default_factory=dict, repr=False, compare=False)
+    bm25_folded: BM25L | None = None
+    _scoped_cache: dict[tuple[str, ...], tuple[BM25L, BM25L]] = field(default_factory=dict, repr=False, compare=False)
     _scoped_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def scoped(self, doc_ids: tuple[str, ...]) -> "RetrievalIndex":
@@ -47,19 +48,21 @@ class RetrievalIndex:
         chunks = {chunk_id: chunk for chunk_id, chunk in self.chunks.items() if chunk.doc_id in selected}
         with self._scoped_lock:
             if key in self._scoped_cache:
-                bm25 = self._scoped_cache.pop(key)
-                self._scoped_cache[key] = bm25
-                return replace(self, chunks=chunks, doc_ids=key, bm25=bm25)
+                pair = self._scoped_cache.pop(key)
+                self._scoped_cache[key] = pair
+                return replace(self, chunks=chunks, doc_ids=key, bm25=pair[0], bm25_folded=pair[1])
         bm25 = BM25L([tokenize_vi(chunk.text, self.tokenizer_mode) for chunk in chunks.values()])
+        bm25_folded = BM25L([tokenize_vi_unaccented(chunk.text, self.tokenizer_mode) for chunk in chunks.values()])
+        pair = (bm25, bm25_folded)
         with self._scoped_lock:
             if key in self._scoped_cache:
-                bm25 = self._scoped_cache.pop(key)
-                self._scoped_cache[key] = bm25
+                pair = self._scoped_cache.pop(key)
+                self._scoped_cache[key] = pair
             else:
                 if len(self._scoped_cache) >= 8:
                     self._scoped_cache.pop(next(iter(self._scoped_cache)))
-                self._scoped_cache[key] = bm25
-        return replace(self, chunks=chunks, doc_ids=key, bm25=bm25)
+                self._scoped_cache[key] = pair
+        return replace(self, chunks=chunks, doc_ids=key, bm25=pair[0], bm25_folded=pair[1])
 
     @classmethod
     def build(
@@ -82,6 +85,7 @@ class RetrievalIndex:
         target.parent.mkdir(parents=True, exist_ok=True)
         hierarchy = validate_hierarchy(chunks, hierarchy_nodes) if hierarchy_nodes is not None else None
         tokens = [tokenize_vi(chunk.text, tokenizer_mode) for chunk in chunks]
+        folded_tokens = [tokenize_vi_unaccented(chunk.text, tokenizer_mode) for chunk in chunks]
         client = qdrant_client or make_qdrant_client()
         collection = "ppl_" + re.sub(r"[^A-Za-z0-9_]", "_", target.name)
         if client.collection_exists(collection):
@@ -174,6 +178,7 @@ class RetrievalIndex:
             embedding_model,
             None,
             hierarchy,
+            bm25_folded=BM25L(folded_tokens),
         )
 
     @classmethod
@@ -190,6 +195,7 @@ class RetrievalIndex:
         if meta["hierarchy_node_count"] is None and any(chunk.parent_id for chunk in chunks):
             raise ValueError("Parented chunks require hierarchy nodes")
         tokens = [tokenize_vi(chunk.text, meta["tokenizer_mode"]) for chunk in chunks]
+        folded_tokens = [tokenize_vi_unaccented(chunk.text, meta["tokenizer_mode"]) for chunk in chunks]
         expected = meta["embedding_config"]
         if expected != embedding_config(os.getenv("EMBEDDING_MODEL") or meta["embedding_model"]):
             raise ValueError("Embedding configuration differs from this index; rebuild the corpus")
@@ -209,6 +215,7 @@ class RetrievalIndex:
             meta["embedding_model"],
             meta.get("embedding_revision"),
             hierarchy=hierarchy,
+            bm25_folded=BM25L(folded_tokens),
         )
 
     def expand_chunk_with_coverage(
@@ -283,9 +290,14 @@ class RetrievalIndex:
 
     def sparse_scores(self, query: str, limit: int) -> dict[str, float]:
         identifiers = list(self.chunks)
-        values = self.bm25.get_scores(tokenize_vi(query, self.tokenizer_mode))
+        accented = self.bm25.get_scores(tokenize_vi(query, self.tokenizer_mode))
+        if self.bm25_folded is not None:
+            folded = self.bm25_folded.get_scores(tokenize_vi_unaccented(query, self.tokenizer_mode))
+            values = [0.65 * float(a) + 0.35 * float(f) for a, f in zip(accented, folded)]
+        else:
+            values = [float(a) for a in accented]
         order = sorted(range(len(values)), key=lambda index: -values[index])[:limit]
-        return {identifiers[index]: float(values[index]) for index in order if values[index] > 0}
+        return {identifiers[index]: values[index] for index in order if values[index] > 0}
 
     def dense_scores(self, query: str, limit: int) -> dict[str, float]:
         vector = embed_query(query, self.embedding_model)

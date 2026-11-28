@@ -675,3 +675,36 @@ def test_docx_nfd_bold_numbered_heading_recognized(tmp_path):
     assert len(pages) == 1
     assert pages[0].section == unicodedata.normalize("NFC", "Chương 1")
     assert pages[0].text == "Nội dung chương một."
+
+
+def test_portrait_pdf_infers_structural_headings_without_bookmarks(tmp_path):
+    path = tmp_path / "portrait_lecture.pdf"
+    document = pymupdf.open()
+    page1 = document.new_page(width=595, height=842)
+    page1.insert_text((72, 120), "I. Overview of perception", fontsize=16)
+    page1.insert_text((72, 160), "Perception reflects objective reality in practice.", fontsize=11)
+    page2 = document.new_page(width=595, height=842)
+    page2.insert_text((72, 120), "Continuation of the same section.", fontsize=11)
+    document.save(path)
+    document.close()
+
+    pages = extract_document(path)
+    assert pages[0].section == "I. Overview of perception"
+    assert pages[1].section == "I. Overview of perception"
+
+
+def test_build_hierarchy_includes_course_and_title_context_header():
+    pages = [PageText(1, "", "Phạm trù thực tiễn là cơ sở của nhận thức.")]
+    chunks, nodes = build_hierarchy(
+        pages,
+        doc_id="d1",
+        course="Triết học Mác - Lênin",
+        source_type="textbook",
+        chunk_tokens=100,
+        overlap_tokens=10,
+        title="bai_giang_triet.pdf",
+        file_type="pdf",
+    )
+    assert chunks[0].section == ""
+    assert chunks[0].text.startswith("Triết học Mác - Lênin | bai_giang_triet.pdf\n")
+    validate_hierarchy(chunks, nodes)

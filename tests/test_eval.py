@@ -166,7 +166,8 @@ def test_unanswerable_seed_jsonl_schema():
     seed_path = Path(__file__).resolve().parents[1] / "eval" / "unanswerable_seed.jsonl"
     assert seed_path.is_file()
     lines = [line for line in seed_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    assert len(lines) == 12
+    assert len(lines) == 22
+    categories = {"out_of_domain": 0, "hard_negative": 0}
     for line in lines:
         row = json.loads(line)
         assert isinstance(row["user_input"], str) and len(row["user_input"].strip()) > 10
@@ -176,3 +177,6 @@ def test_unanswerable_seed_jsonl_schema():
         assert row["expected_source"] == ""
         assert row["expected_pages"] == []
         assert row["answerable"] is False
+        assert row["category"] in categories
+        categories[row["category"]] += 1
+    assert categories == {"out_of_domain": 12, "hard_negative": 10}
