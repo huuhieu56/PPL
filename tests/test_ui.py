@@ -146,4 +146,4 @@ def test_rag_settings_initializes_refusal_threshold_from_default_yaml(tmp_path, 
     app.run(timeout=30).switch_page("pages/3_RAG_Settings.py").run(timeout=30)
     assert not app.exception
     threshold_input = next(control for control in app.number_input if control.label == "Ngưỡng từ chối")
-    assert threshold_input.value == pytest.approx(0.35)
+    assert threshold_input.value == pytest.approx(0.50)

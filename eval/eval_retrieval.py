@@ -276,7 +276,19 @@ def main(argv: list[str] | None = None) -> None:
     sweep_answerable_scores: list[float] = []
     sweep_unanswerable_scores: list[float] = []
 
+    import src.index as index_module
+
     client = QdrantClient(path=str(args.qdrant_dir))
+    original_embed_query = index_module.embed_query
+    query_vec_cache: dict[tuple[str, str], list[float]] = {}
+
+    def cached_embed_query(text: str, model: str):
+        key = (text, model)
+        if key not in query_vec_cache:
+            query_vec_cache[key] = original_embed_query(text, model)
+        return query_vec_cache[key]
+
+    index_module.embed_query = cached_embed_query
     try:
         index = RetrievalIndex.load(args.index_dir, qdrant_client=client)
         for method in methods:
@@ -330,6 +342,7 @@ def main(argv: list[str] | None = None) -> None:
                     flush=True,
                 )
     finally:
+        index_module.embed_query = original_embed_query
         client.close()
 
     coarse_thresholds = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7]
