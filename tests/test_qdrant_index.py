@@ -247,3 +247,29 @@ def test_dual_bm25_matches_unaccented_vietnamese_queries(tmp_path, monkeypatch):
     assert accented_scores["c1"] > unaccented_scores["c1"]
     scoped = index.scoped(("d2",))
     assert "c2" in scoped.sparse_scores("nghia vu vien chuc nha nuoc", 2)
+
+
+def test_qdrant_keepalive_skips_local_http_and_pings_when_enabled(monkeypatch):
+    import time
+    from src.index import start_qdrant_keepalive
+
+    monkeypatch.setenv("QDRANT_URL", "http://127.0.0.1:6333")
+    monkeypatch.delenv("QDRANT_KEEPALIVE_HOURS", raising=False)
+    assert start_qdrant_keepalive() is None
+
+    pings = []
+
+    class FakeClient:
+        def get_collections(self):
+            pings.append(1)
+            return []
+
+    stop = start_qdrant_keepalive(interval_hours=0.00001, client_factory=FakeClient)
+    assert stop is not None
+    try:
+        deadline = time.monotonic() + 2.0
+        while not pings and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(pings) >= 1
+    finally:
+        stop.set()

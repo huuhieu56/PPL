@@ -3,12 +3,14 @@ from pathlib import Path
 
 import streamlit as st
 
+from src.index import start_qdrant_keepalive
 from src.ui import authenticate, database, seed_users
 
 
 st.set_page_config(page_title="Trợ lý học tập RAG", page_icon="🎓", layout="wide")
 db = database()
 seed_users(db)
+start_qdrant_keepalive()
 
 
 def login():

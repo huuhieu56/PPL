@@ -1,4 +1,5 @@
 import json
+import logging
 import os
 import re
 import shutil
@@ -15,12 +16,59 @@ from src.embeddings import embed_documents, embed_query, embedding_config
 from src.chunking import tokenize_vi, tokenize_vi_unaccented, validate_hierarchy
 from src.models import Chunk
 
+_keepalive_lock = threading.Lock()
+_keepalive_stop: threading.Event | None = None
+
 
 def make_qdrant_client() -> QdrantClient:
     return QdrantClient(
         url=os.getenv("QDRANT_URL", "http://127.0.0.1:6333"),
         api_key=os.getenv("QDRANT_API_KEY") or None,
     )
+
+
+def ping_qdrant(client: QdrantClient | None = None) -> bool:
+    try:
+        (client or make_qdrant_client()).get_collections()
+        return True
+    except Exception:
+        logging.warning("Qdrant keepalive ping failed", exc_info=True)
+        return False
+
+
+def start_qdrant_keepalive(
+    interval_hours: float | None = None,
+    client_factory=make_qdrant_client,
+) -> threading.Event | None:
+    """Start a single daemon thread that periodically pings remote Qdrant Cloud."""
+    global _keepalive_stop
+    url = os.getenv("QDRANT_URL", "http://127.0.0.1:6333").strip()
+    if interval_hours is None:
+        raw = os.getenv("QDRANT_KEEPALIVE_HOURS", "").strip()
+        if raw:
+            interval_hours = float(raw)
+        elif url.lower().startswith("https://"):
+            interval_hours = 6.0
+        else:
+            return None
+    if interval_hours <= 0:
+        return None
+    interval_seconds = interval_hours * 3600.0
+    with _keepalive_lock:
+        if _keepalive_stop is not None and not _keepalive_stop.is_set():
+            return _keepalive_stop
+        stop_event = threading.Event()
+
+        def _loop() -> None:
+            while not stop_event.wait(interval_seconds):
+                try:
+                    ping_qdrant(client_factory())
+                except Exception:
+                    logging.warning("Qdrant keepalive client creation failed", exc_info=True)
+
+        threading.Thread(target=_loop, name="qdrant-keepalive", daemon=True).start()
+        _keepalive_stop = stop_event
+        return stop_event
 
 
 @dataclass
