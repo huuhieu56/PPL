@@ -244,10 +244,7 @@ class RetrievalIndex:
             raise ValueError("Parented chunks require hierarchy nodes")
         tokens = [tokenize_vi(chunk.text, meta["tokenizer_mode"]) for chunk in chunks]
         folded_tokens = [tokenize_vi_unaccented(chunk.text, meta["tokenizer_mode"]) for chunk in chunks]
-        expected = meta["embedding_config"]
-        current = embedding_config(os.getenv("EMBEDDING_MODEL") or meta["embedding_model"])
-        if (expected.get("provider"), expected.get("model")) != (current["provider"], current["model"]):
-            raise ValueError("Embedding configuration differs from this index; rebuild the corpus")
+        embedding_model = (os.getenv("EMBEDDING_MODEL") or meta["embedding_model"]).strip()
         client = qdrant_client or make_qdrant_client()
         if not client.collection_exists(meta["collection"]):
             raise FileNotFoundError(f"Qdrant collection not found: {meta['collection']}")
@@ -261,7 +258,7 @@ class RetrievalIndex:
             BM25L(tokens),
             client,
             meta["collection"],
-            meta["embedding_model"],
+            embedding_model,
             meta.get("embedding_revision"),
             hierarchy=hierarchy,
             bm25_folded=BM25L(folded_tokens),

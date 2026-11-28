@@ -34,9 +34,9 @@ def load_index(path: str):
 
 try:
     index = load_index(str(settings.data_dir / "indexes" / active["version_id"]))
-except Exception:
+except Exception as error:
     logging.exception("Chat index load failed")
-    st.error("Không tải được kho tài liệu. Kiểm tra Qdrant và chỉ mục của kho đang hoạt động.")
+    st.error(f"Không tải được kho tài liệu: {error}")
     st.stop()
 saved_configs = db.list_rag_configs()
 config_by_name = {item["name"]: RagConfig(**item["config"]) for item in saved_configs}
