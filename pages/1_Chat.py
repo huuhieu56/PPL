@@ -3,7 +3,7 @@ import logging
 
 import streamlit as st
 
-from src.config import load_settings
+from src.config import default_rag_config, load_settings
 from src.models import RagConfig
 from src.rag import answer_question, chat_model
 from src.index import RetrievalIndex
@@ -41,7 +41,7 @@ except Exception:
 saved_configs = db.list_rag_configs()
 config_by_name = {item["name"]: RagConfig(**item["config"]) for item in saved_configs}
 config_name = st.sidebar.selectbox("Cấu hình RAG", list(config_by_name) or ["Mặc định"])
-config = config_by_name.get(config_name, RagConfig(model=settings.llm_model))
+config = config_by_name.get(config_name, default_rag_config(model=settings.llm_model))
 client = chat_model(settings, config.model or settings.llm_model)
 
 available_docs = sorted({chunk.doc_id for chunk in index.chunks.values()}, key=lambda key: document_names.get(key, key))

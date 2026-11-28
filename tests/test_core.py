@@ -621,3 +621,57 @@ def test_grouped_citations_keep_valid_numbers_and_strip_invalid():
     cleaned_bad, cited_bad = _valid_citations("Ngoài tài liệu [99, 100].", [r1, r2])
     assert cleaned_bad == "Ngoài tài liệu."
     assert cited_bad == []
+
+
+def test_rag_keeps_uncovered_third_page_without_repeating_middle_page(monkeypatch):
+    from qdrant_client import QdrantClient
+    import tempfile
+    from src.index import RetrievalIndex
+
+    chunks, nodes = build_hierarchy(
+        [
+            PageText(1, "Chương 1", "Nội dung trang một."),
+            PageText(2, "Chương 1", "Nội dung trang hai."),
+            PageText(3, "Chương 1", "Nội dung trang ba."),
+        ],
+        doc_id="d1", course="M", source_type="slide", chunk_tokens=50, overlap_tokens=0,
+    )
+    monkeypatch.setattr("src.index.embed_documents", lambda texts, _m: [[1.0, 0.0] for _ in texts])
+    monkeypatch.setenv("EMBEDDING_API_KEY", "test-key")
+    with tempfile.TemporaryDirectory() as tmp:
+        index = RetrievalIndex.build(
+            chunks, Path(tmp) / "idx", "whitespace", "api-model",
+            qdrant_client=QdrantClient(":memory:"), hierarchy_nodes=nodes,
+        )
+        monkeypatch.setattr("src.rag.retrieve", lambda *_args: [
+            SearchResult(chunks[0], 0.95, 1, "dense"),
+            SearchResult(chunks[2], 0.85, 2, "dense"),
+        ])
+        captured = []
+        client = SimpleNamespace(
+            invoke=lambda msgs, **_kw: captured.append(msgs[1]["content"])
+            or SimpleNamespace(text="Trả lời [1] [2].", usage_metadata={"input_tokens": None, "output_tokens": None})
+        )
+        answer = answer_question(
+            "Hỏi", index, RagConfig(context_k=2, context_parent_words=200, use_reranker=False), client, "test",
+        )
+        assert [c["chunk_id"] for c in answer.citations] == [chunks[0].chunk_id, chunks[2].chunk_id]
+        assert "Nội dung trang ba." in captured[0]
+        assert captured[0].count("Nội dung trang hai.") == 1
+        assert answer.prompt_tokens == 0 and answer.completion_tokens == 0
+
+
+def test_docx_nfd_bold_numbered_heading_recognized(tmp_path):
+    import unicodedata
+
+    path = tmp_path / "nfd.docx"
+    document = Document()
+    bold_heading = document.add_paragraph()
+    bold_heading.add_run(unicodedata.normalize("NFD", "Chương 1")).bold = True
+    document.add_paragraph("Nội dung chương một.")
+    document.save(path)
+
+    pages = extract_document(path)
+    assert len(pages) == 1
+    assert pages[0].section == unicodedata.normalize("NFC", "Chương 1")
+    assert pages[0].text == "Nội dung chương một."

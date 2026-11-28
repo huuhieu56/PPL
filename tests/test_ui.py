@@ -135,3 +135,15 @@ def test_document_scope_survives_leaving_chat(tmp_path, monkeypatch):
     app.switch_page("pages/2_Documents.py").run(timeout=30)
     app.switch_page("pages/1_Chat.py").run(timeout=30)
     assert not app.exception and app.multiselect[0].value == ["doc"]
+
+
+def test_rag_settings_initializes_refusal_threshold_from_default_yaml(tmp_path, monkeypatch):
+    settings = load_settings(tmp_path)
+    monkeypatch.setattr("src.config.load_settings", lambda: settings)
+    monkeypatch.setattr("src.ui.load_settings", lambda: settings)
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    app.session_state["user"] = {"username": "admin", "role": "admin"}
+    app.run(timeout=30).switch_page("pages/3_RAG_Settings.py").run(timeout=30)
+    assert not app.exception
+    threshold_input = next(control for control in app.number_input if control.label == "Ngưỡng từ chối")
+    assert threshold_input.value == pytest.approx(0.35)

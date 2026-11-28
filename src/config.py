@@ -5,6 +5,8 @@ from pathlib import Path
 import yaml
 from dotenv import load_dotenv
 
+from src.models import RagConfig
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -34,3 +36,12 @@ def load_settings(root: Path | None = None) -> Settings:
 def load_yaml(path: Path | str) -> dict:
     with Path(path).open(encoding="utf-8") as stream:
         return yaml.safe_load(stream) or {}
+
+
+def default_rag_config(model: str = "", config_path: Path | str | None = None) -> RagConfig:
+    path = Path(config_path) if config_path is not None else Path(__file__).resolve().parents[1] / "configs" / "default.yaml"
+    retrieval = load_yaml(path).get("retrieval", {}) if path.is_file() else {}
+    params = {key: value for key, value in retrieval.items() if key in RagConfig.__dataclass_fields__}
+    if model:
+        params["model"] = model
+    return RagConfig(**params)

@@ -105,6 +105,24 @@ def build_corpus(
     return CorpusBuildResult(version_id, chunks_path, hierarchy_path, len(all_chunks), manifest_hash)
 
 
+def _prune_versions(settings, database, keep_version: str | None) -> bool:
+    old_versions = [version for version in database.list_corpus_versions() if version != keep_version]
+    if not old_versions:
+        return False
+    client = index_module.make_qdrant_client()
+    for version in old_versions:
+        if not re.fullmatch(r"[0-9a-f]{16}", version):
+            raise ValueError(f"Unsafe corpus version ID: {version}")
+        collection = f"ppl_{version}"
+        if client.collection_exists(collection):
+            client.delete_collection(collection)
+        for folder in ("indexes", "processed"):
+            directory = settings.data_dir / folder / version
+            if directory.exists():
+                shutil.rmtree(directory)
+    return True
+
+
 def index_corpus(
     files: list[Path],
     metadata: dict[str, dict],
@@ -152,19 +170,7 @@ def index_corpus(
         "chunk_count": len(chunks),
         "node_count": len(nodes),
     })
-    old_versions = [version for version in database.list_corpus_versions() if version != corpus.version_id]
-    if old_versions:
-        client = index_module.make_qdrant_client()
-        for version in old_versions:
-            if not re.fullmatch(r"[0-9a-f]{16}", version):
-                raise ValueError(f"Unsafe corpus version ID: {version}")
-            collection = f"ppl_{version}"
-            if client.collection_exists(collection):
-                client.delete_collection(collection)
-            for folder in ("indexes", "processed"):
-                directory = settings.data_dir / folder / version
-                if directory.exists():
-                    shutil.rmtree(directory)
+    if _prune_versions(settings, database, corpus.version_id):
         database.prune_corpus_versions(corpus.version_id)
     return corpus
 
@@ -189,19 +195,7 @@ def remove_document(doc_id: str, settings, database, chunking: dict, retrieval: 
         }
         keep_version = index_corpus(paths, metadata, settings, database, chunking, retrieval).version_id
 
-    client = index_module.make_qdrant_client()
-    for version in database.list_corpus_versions():
-        if version == keep_version:
-            continue
-        if not re.fullmatch(r"[0-9a-f]{16}", version):
-            raise ValueError(f"Unsafe corpus version ID: {version}")
-        collection = f"ppl_{version}"
-        if client.collection_exists(collection):
-            client.delete_collection(collection)
-        for folder in ("indexes", "processed"):
-            directory = settings.data_dir / folder / version
-            if directory.exists():
-                shutil.rmtree(directory)
+    _prune_versions(settings, database, keep_version)
 
     database.finish_document_removal(doc_id, keep_version)
     managed_source = source.is_relative_to((settings.data_dir / "raw").resolve())

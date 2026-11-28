@@ -81,7 +81,7 @@ def _extract_pdf(path: Path) -> list[PageText]:
         for number, page in enumerate(document, start=1):
             while outline_index < len(outline) and outline[outline_index][2] <= number:
                 level, title, _ = outline[outline_index]
-                headings = headings[: level - 1] + [title.strip()]
+                headings = headings[: level - 1] + [unicodedata.normalize("NFC", title.strip())]
                 outline_index += 1
             text = _native_pdf_text(page)
             section = " > ".join(headings) if outline else _pdf_slide_title(page)
@@ -90,7 +90,10 @@ def _extract_pdf(path: Path) -> list[PageText]:
             image_area = max((rect.get_area() for image in images for rect in page.get_image_rects(image[0])), default=0)
             if not text or (len(text.split()) < 20 and image_area >= page.rect.get_area() * 0.25):
                 try:
-                    ocr_text = page.get_text("text", textpage=page.get_textpage_ocr(language="vie+eng", dpi=300)).strip()
+                    ocr_text = unicodedata.normalize(
+                        "NFC",
+                        page.get_text("text", textpage=page.get_textpage_ocr(language="vie+eng", dpi=300)).strip(),
+                    )
                     if len(ocr_text) > len(text) and usable_ocr(ocr_text):
                         text = ocr_text
                     elif len(ocr_text) > len(text):
@@ -153,7 +156,7 @@ def _extract_docx(path: Path) -> list[PageText]:
                 if any(cell.text.strip() for cell in row.cells)
             ).strip()
         else:
-            text = block.text.strip()
+            text = unicodedata.normalize("NFC", block.text.strip())
             if text:
                 style_level = _docx_heading_level(block)
                 marker = _heading_marker(text)

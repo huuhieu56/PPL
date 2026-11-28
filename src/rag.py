@@ -120,8 +120,8 @@ def answer_question(
             config={"run_name": "rewrite_followup"},
         )
         rewrite_usage = getattr(rewrite, "usage_metadata", None) or {}
-        rewrite_in = int(rewrite_usage.get("input_tokens", 0))
-        rewrite_out = int(rewrite_usage.get("output_tokens", 0))
+        rewrite_in = int(rewrite_usage.get("input_tokens") or 0)
+        rewrite_out = int(rewrite_usage.get("output_tokens") or 0)
         search_query = rewrite.text.strip() or query
     results = retrieve(search_query, index, rag_config)
     if rag_config.use_reranker:
@@ -130,10 +130,22 @@ def answer_question(
     if confidence < rag_config.refusal_threshold:
         return RagAnswer(REFUSAL_TEXT, [], True, rewrite_in, rewrite_out, (time.perf_counter() - retrieval_started) * 1000, 0.0)
     selected = []
-    selected_covered: list[frozenset[str]] = []
+    all_covered: set[str] = set()
     for result in results:
+        if result.chunk.parent_id and result.chunk.parent_id in all_covered:
+            continue
         if hasattr(index, "expand_chunk_with_coverage"):
-            chunk, covered = index.expand_chunk_with_coverage(result.chunk, rag_config.context_parent_words)
+            try:
+                chunk, covered = index.expand_chunk_with_coverage(
+                    result.chunk,
+                    rag_config.context_parent_words,
+                    exclude_node_ids=all_covered,
+                )
+            except TypeError:
+                chunk, covered = index.expand_chunk_with_coverage(
+                    result.chunk,
+                    rag_config.context_parent_words,
+                )
         else:
             chunk, covered = index.expand_chunk(result.chunk, rag_config.context_parent_words), frozenset()
         same_parent_overlap = bool(
@@ -145,11 +157,10 @@ def answer_question(
                 for previous in selected
             )
         )
-        covered_overlap = bool(covered and any(covered & prev for prev in selected_covered))
-        if same_parent_overlap or covered_overlap:
+        if same_parent_overlap:
             continue
         selected.append(replace(result, chunk=chunk))
-        selected_covered.append(covered)
+        all_covered.update(covered)
         if len(selected) >= rag_config.context_k:
             break
     results = selected
@@ -169,8 +180,8 @@ def answer_question(
         text=text,
         citations=citations,
         refused=refused,
-        prompt_tokens=rewrite_in + int(usage.get("input_tokens", 0)),
-        completion_tokens=rewrite_out + int(usage.get("output_tokens", 0)),
+        prompt_tokens=rewrite_in + int(usage.get("input_tokens") or 0),
+        completion_tokens=rewrite_out + int(usage.get("output_tokens") or 0),
         retrieval_ms=retrieval_ms,
         generation_ms=(time.perf_counter() - generation_started) * 1000,
     )

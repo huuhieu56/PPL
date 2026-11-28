@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -34,6 +35,7 @@ class RetrievalIndex:
     hierarchy: dict[str, dict] | None = None
     doc_ids: tuple[str, ...] = ()
     _scoped_cache: dict[tuple[str, ...], BM25L] = field(default_factory=dict, repr=False, compare=False)
+    _scoped_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
 
     def scoped(self, doc_ids: tuple[str, ...]) -> "RetrievalIndex":
         if not doc_ids:
@@ -43,14 +45,20 @@ class RetrievalIndex:
             raise ValueError("Selected documents are not in this index")
         key = tuple(sorted(selected))
         chunks = {chunk_id: chunk for chunk_id, chunk in self.chunks.items() if chunk.doc_id in selected}
-        if key in self._scoped_cache:
-            bm25 = self._scoped_cache.pop(key)
-            self._scoped_cache[key] = bm25
-        else:
-            bm25 = BM25L([tokenize_vi(chunk.text, self.tokenizer_mode) for chunk in chunks.values()])
-            if len(self._scoped_cache) >= 8:
-                self._scoped_cache.pop(next(iter(self._scoped_cache)))
-            self._scoped_cache[key] = bm25
+        with self._scoped_lock:
+            if key in self._scoped_cache:
+                bm25 = self._scoped_cache.pop(key)
+                self._scoped_cache[key] = bm25
+                return replace(self, chunks=chunks, doc_ids=key, bm25=bm25)
+        bm25 = BM25L([tokenize_vi(chunk.text, self.tokenizer_mode) for chunk in chunks.values()])
+        with self._scoped_lock:
+            if key in self._scoped_cache:
+                bm25 = self._scoped_cache.pop(key)
+                self._scoped_cache[key] = bm25
+            else:
+                if len(self._scoped_cache) >= 8:
+                    self._scoped_cache.pop(next(iter(self._scoped_cache)))
+                self._scoped_cache[key] = bm25
         return replace(self, chunks=chunks, doc_ids=key, bm25=bm25)
 
     @classmethod
@@ -203,7 +211,12 @@ class RetrievalIndex:
             hierarchy=hierarchy,
         )
 
-    def expand_chunk_with_coverage(self, chunk: Chunk, max_words: int = 900) -> tuple[Chunk, frozenset[str]]:
+    def expand_chunk_with_coverage(
+        self,
+        chunk: Chunk,
+        max_words: int = 900,
+        exclude_node_ids: frozenset[str] | set[str] | None = None,
+    ) -> tuple[Chunk, frozenset[str]]:
         if max_words <= 0:
             raise ValueError("max_words must be positive")
         parent = (self.hierarchy or {}).get(chunk.parent_id)
@@ -249,6 +262,8 @@ class RetrievalIndex:
                 if not 0 <= adjacent < len(pages):
                     continue
                 page = pages[adjacent]
+                if exclude_node_ids and page["node_id"] in exclude_node_ids:
+                    continue
                 if not page["text"] or used + len(page["text"].split()) > max_words:
                     continue
                 if side == "left":
