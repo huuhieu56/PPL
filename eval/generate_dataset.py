@@ -32,16 +32,16 @@ from src.embeddings import api_embeddings, embedding_config
 from src.index import RetrievalIndex
 from src.rag import chat_model
 
-PRESERVE_FILES = {'unanswerable_seed.jsonl'}
+PRESERVE_FILES = {'unanswerable_seed.jsonl', 'report'}
 
 folder = ROOT / 'eval'
 source_folder = ROOT / 'data'
 source_paths = [source_folder / relative for relative in (
-    'triet_hoc/ptit-philosophy-lecture-2021.pdf',
-    'kinh_te_chinh_tri/ptit-economics-lecture-2021.pdf',
-    'phap_luat_dai_cuong/ptit-law-lecture-2019.pdf',
-    'lich_su_dang/bai_giang_2021.pdf',
-    'cnxh_khoa_hoc/socialism-national-textbook-unverified-edition.pdf',
+    'triet_hoc/triet_hoc_mac_lenin_2021.pdf',
+    'kinh_te_chinh_tri/kinh_te_chinh_tri_mac_lenin.pdf',
+    'cnxh_khoa_hoc/chu_nghia_xa_hoi_khoa_hoc_2021.pdf',
+    'lich_su_dang/lich_su_dang_2023.pdf',
+    'tu_tuong_hcm/tu_tuong_ho_chi_minh_2021.pdf',
 )]
 missing = [str(path) for path in source_paths if not path.is_file()]
 if missing:
@@ -87,26 +87,47 @@ for path in source_paths:
     )
     chunks.extend(new_chunks)
     nodes.extend(new_nodes)
-    # Fixed random source excerpts for a small pilot, before any benchmark exists.
-    eligible = [i for i in range(7, len(pages) - 4) if all(len(p.text.split()) >= 140 for p in pages[i:i + 5])]
-    start = rng.choice(eligible)
-    excerpt = pages[start:start + 5]
-    excerpt_pages_by_doc[doc_id] = excerpt
-    documents.append(
-        Document(
-            page_content='\n\n'.join(p.text for p in excerpt),
-            metadata={'doc_id': doc_id, 'source': path.name, 'pages': [p.page for p in excerpt]},
+    # Sample 4 spread-out 4-page excerpts per textbook (16 pages/book, 80 pages total) for 100 diverse questions.
+    eligible = [i for i in range(5, max(6, len(pages) - 4)) if all(len(p.text.split()) >= 100 for p in pages[i:i + 4])]
+    if not eligible:
+        eligible = list(range(0, max(1, len(pages) - 4), 4))
+    chosen_starts: list[int] = []
+    if len(eligible) <= 4:
+        chosen_starts = eligible
+    else:
+        step = len(eligible) / 4
+        for slot in range(4):
+            bucket = eligible[int(slot * step): max(int((slot + 1) * step), int(slot * step) + 1)]
+            pick = rng.choice(bucket)
+            if not chosen_starts or all(abs(pick - prev) >= 4 for prev in chosen_starts):
+                chosen_starts.append(pick)
+            else:
+                for cand in bucket:
+                    if all(abs(cand - prev) >= 4 for prev in chosen_starts):
+                        chosen_starts.append(cand)
+                        break
+    book_excerpt_pages = []
+    for start in sorted(chosen_starts):
+        excerpt = pages[start:start + 4]
+        book_excerpt_pages.extend(excerpt)
+        documents.append(
+            Document(
+                page_content='\n\n'.join(p.text for p in excerpt),
+                metadata={'doc_id': doc_id, 'source': path.name, 'pages': [p.page for p in excerpt]},
+            )
         )
-    )
+    excerpt_pages_by_doc[doc_id] = book_excerpt_pages
     source_records.append({
         'doc_id': doc_id,
+        'course': course,
         'source': str(path),
+        'filename': path.name,
         'sha256': digest,
         'extracted_pages': len(pages),
         'chunks': len(new_chunks),
-        'benchmark_source_pages': [p.page for p in excerpt],
+        'benchmark_source_pages': [p.page for p in book_excerpt_pages],
     })
-    print('Fresh extraction/chunking:', course, len(pages), len(new_chunks), flush=True)
+    print('Fresh extraction/chunking:', course, len(pages), len(new_chunks), 'sampled pages:', len(book_excerpt_pages), flush=True)
 
 (folder / 'sources.json').write_text(json.dumps(source_records, ensure_ascii=False, indent=2), encoding='utf-8')
 
@@ -129,15 +150,15 @@ embeddings = LangchainEmbeddingsWrapper(
     api_embeddings(embedding['model'], embedding['base_url'], os.environ['EMBEDDING_API_KEY'])
 )
 model = chat_model(settings)
-model.max_retries = 0
-run_config = RunConfig(timeout=120, max_retries=0, max_workers=1)
+model.max_retries = 2
+run_config = RunConfig(timeout=120, max_retries=2, max_workers=2)
 llm = LangchainLLMWrapper(model, run_config=run_config, bypass_n=True)
 generator = TestsetGenerator(llm=llm, embedding_model=embeddings)
 
 try:
     testset = generator.generate_with_langchain_docs(
         documents,
-        testset_size=25,
+        testset_size=100,
         query_distribution=[(SingleHopSpecificQuerySynthesizer(llm=llm), 1.0)],
         run_config=run_config,
     )

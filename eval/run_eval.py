@@ -130,7 +130,7 @@ if answerable_records:
     embeddings = LangchainEmbeddingsWrapper(
         api_embeddings(embedding['model'], embedding['base_url'], os.environ['EMBEDDING_API_KEY'])
     )
-    run_config = RunConfig(timeout=90, max_retries=0, max_workers=1)
+    run_config = RunConfig(timeout=120, max_retries=2, max_workers=2)
     metrics = [Faithfulness(), AnswerRelevancy(), ContextPrecision(), ContextRecall()]
     # Request separate generations: an OpenAI-compatible endpoint may ignore n=3.
     result = evaluate(
@@ -215,3 +215,5 @@ summary = {
 }
 (folder / 'summary.json').write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
 print(json.dumps(summary, ensure_ascii=False), flush=True)
+from eval.build_report import build_report
+build_report(ROOT / 'eval')
