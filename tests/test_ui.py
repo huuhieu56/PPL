@@ -97,6 +97,7 @@ def test_admin_can_submit_upload_and_inspect_saved_chunk(tmp_path, monkeypatch):
     app.run(timeout=30).switch_page("pages/2_Documents.py").run(timeout=30)
     assert not app.exception
     assert any(button.label == "Bắt đầu xử lý" for button in app.button)
+    assert any(button.label == "Lập lại chỉ mục (Re-embed)" for button in app.button)
     assert any(button.label == "Xóa tài liệu" for button in app.button)
     assert any("Tế bào là đơn vị cơ bản" in area.value for area in app.text_area)
 

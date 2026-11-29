@@ -122,9 +122,11 @@ def test_api_embeddings_used_for_build_and_query(tmp_path, monkeypatch):
     assert ("documents", ["toán học"]) in calls
     assert ("query", "định nghĩa") in calls
     assert any(item[0] == "init" and item[1]["api_key"] == "example-secret" for item in calls)
-    monkeypatch.setenv("EMBEDDING_MODEL", "different-model")
-    with pytest.raises(ValueError, match="Embedding configuration"):
-        RetrievalIndex.load(path, qdrant_client=client)
+    # Changing proxy/base_url or model alias (e.g. gateway prefix) must still load cleanly using current env model
+    monkeypatch.setenv("EMBEDDING_BASE_URL", "http://100.115.84.21:20128/v1")
+    monkeypatch.setenv("EMBEDDING_MODEL", "baai/bge-m3")
+    reloaded = RetrievalIndex.load(path, qdrant_client=client)
+    assert reloaded.embedding_model == "baai/bge-m3"
 
 
 def test_all_zero_scores_do_not_become_positive():

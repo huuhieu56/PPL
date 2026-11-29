@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import streamlit as st
@@ -75,6 +76,37 @@ if documents:
         [{"Tài liệu": item["filename"], "Môn học": item.get("course", ""), "Loại": item.get("source_type", ""), "Trạng thái": item["status"]} for item in documents.values()],
         width="stretch", hide_index=True,
     )
+
+    current_embedding = (os.getenv("EMBEDDING_MODEL") or retrieval["embedding_model"]).strip()
+    meta_path = settings.data_dir / "indexes" / active["version_id"] / "index_meta.json"
+    indexed_embedding = (
+        json.loads(meta_path.read_text(encoding="utf-8")).get("embedding_model", "")
+        if meta_path.is_file()
+        else ""
+    )
+    if indexed_embedding and indexed_embedding != current_embedding:
+        st.warning(
+            f"Chỉ mục hiện tại dùng `{indexed_embedding}`, còn `.env` đang dùng `{current_embedding}`. "
+            "Bấm nút bên dưới để re-embed lại theo model mới."
+        )
+    if st.button("Lập lại chỉ mục (Re-embed)", help="Tạo lại embedding cho toàn bộ tài liệu hiện có theo cấu hình .env hiện tại (tái sử dụng chunk đã parse)."):
+        paths = [Path(item["source_path"]) for item in documents.values()]
+        missing = [str(p) for p in paths if not p.is_file()]
+        if missing:
+            st.error(f"Thiếu file nguồn để lập lại chỉ mục: {', '.join(missing[:3])}")
+        else:
+            metadata = {
+                str(item["source_path"]): {key: item[key] for key in ("course", "source_type", "semester") if key in item}
+                for item in documents.values()
+            }
+            try:
+                with st.spinner(f"Đang re-embed {len(paths)} tài liệu với {current_embedding}..."):
+                    result = index_corpus(paths, metadata, settings, db, chunking, retrieval)
+            except Exception as error:
+                st.error(f"Không thể lập lại chỉ mục: {error}. Corpus đang dùng không thay đổi.")
+            else:
+                st.session_state.document_notice = f"Đã lập lại chỉ mục {len(paths)} tài liệu ({result.chunk_count} chunk) với `{current_embedding}`."
+                st.rerun()
 
     st.subheader("Kiểm tra chunk")
     chunks = [Chunk(**json.loads(line)) for line in Path(active["chunks_path"]).read_text(encoding="utf-8").splitlines() if line]
