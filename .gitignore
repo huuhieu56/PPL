@@ -23,9 +23,8 @@ runs/
 *.db
 *.sqlite3
 
-# Eval outputs and local textbook PDFs
-/eval/*
-!/eval/*.py
-!/eval/*.md
-!/eval/unanswerable_seed.jsonl
+# Eval binary indexes and local textbook PDFs
+/eval/index/
+/eval/qdrant/
+/eval/__pycache__/
 /data/**/*.pdf
